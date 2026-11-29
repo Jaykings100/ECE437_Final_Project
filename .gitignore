@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/vivado/
+*.jou
+*.str
+*.wdb
+*.pb
+xsim.dir/
