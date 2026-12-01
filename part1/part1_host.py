@@ -86,13 +86,13 @@ def open_cam(port="lvds", clk40=True, free_run=False, exposure_us=None):
     return _cam
 
 
-def read_frame(port="lvds", raw_order=False):
+def read_frame(port="lvds", raw_order=False, timeout=5.0):
     """port 'lvds'|'par' -> (seq:int, 1-D pixel array of length W*H).
     If raw_order=True on 'lvds', returns the raw 4-lane FIFO word order before Fig. 19 unscrambling."""
     cam = open_cam(port=port, clk40=(port == "lvds"))
     if port == "lvds" and raw_order:
         # Grab raw 12-bit words in FIFO order (Out1, Out2, Out3, Out4 per word) before _frame_from_flat
-        px, info = cam.grab_frame()
+        px, info = cam.grab_frame(timeout=timeout)
         # Re-pack raster back to FIFO order (even-L, even-R, odd-L, odd-R) so unscramble() can test all 48 permutations
         g = np.empty((H // 2, W // 2, 4), dtype=px.dtype)
         g[:, :, 0] = px[0::2, :W // 2]
@@ -100,7 +100,7 @@ def read_frame(port="lvds", raw_order=False):
         g[:, :, 2] = px[1::2, :W // 2]
         g[:, :, 3] = px[1::2, W // 2:]
         return info["seq"], g.reshape(-1)
-    px, info = cam.grab_frame()
+    px, info = cam.grab_frame(timeout=timeout)
     return info["seq"], np.asarray(px).reshape(-1)
 
 
@@ -346,23 +346,54 @@ def referee(n=8, exposure_us=6000.0):
     print("Saved referee.npz and referee.png")
 
 
-def sweep(exps_us, port="par", fn="sweep.npz"):
-    """1b dataset: 15-step geometric exposure sweep (2 consecutive frames per step) + 2 dark frames."""
+def sweep(exps_us, port="par", fn="sweep.npz", auto_max=False):
+    """1b dataset: 15-step geometric exposure sweep (2 consecutive frames per step) + 2 dark frames.
+    Flushes 5 frames after each exposure change so all 3 DDR3 ring slots + 1 in-flight sensor frame clear."""
     open_cam(port, clk40=(port == "lvds"))
+    fs = 4095.0 if port == "lvds" else 1023.0
+    roi = np.s_[H // 2 - 50:H // 2 + 50, W // 2 - 50:W // 2 + 50]
     grab = (lambda: lvds_img()) if port == "lvds" else (lambda: read_frame("par")[1].reshape(H, W))
 
     def pair(e):
         set_exposure(e)
-        for _ in range(3):
-            grab()   # flush frames taken at the old exposure
+        for _ in range(5):
+            grab()   # flush 3 DDR3 ring slots + 1 in-flight sensor frame + 1 margin
         return grab(), grab()
 
-    A, B = [] , []
+    if auto_max:
+        min_us = float(exps_us[0])
+        # Probe at 10 ms (and scale up/down if too dim or already saturated) to find ~1.25x saturation
+        probe_us = 10000.0
+        for _ in range(3):
+            a_p, _ = pair(probe_us)
+            m_p = float(a_p[roi].mean())
+            if m_p > 0.85 * fs:
+                probe_us = max(min_us * 2.0, probe_us * 0.25)
+            elif m_p < 0.08 * fs:
+                probe_us = min(500000.0, probe_us * 5.0)
+            else:
+                break
+        a_0, _ = pair(min_us)
+        m_0 = float(a_0[roi].mean())
+        a_p, _ = pair(probe_us)
+        m_p = float(a_p[roi].mean())
+        slope = max((m_p - m_0) / max(probe_us - min_us, 1.0), 1e-4)
+        sat_us = (fs - m_0) / slope
+        max_us = min(800000.0, max(min_us * 10.0, sat_us * 1.25))
+        print(f"  auto-range: probe {probe_us:.0f} us -> {m_p:.1f} DN (baseline {m_0:.1f} DN) => est sat {sat_us:.0f} us, using max {max_us:.0f} us")
+        exps_us = np.geomspace(min_us, max_us, 15)
+
+    A, B = [], []
     for idx, e in enumerate(exps_us):
         a, b = pair(e)
         A.append(a); B.append(b)
-        roi_mean = float(a[H // 2 - 50:H // 2 + 50, W // 2 - 50:W // 2 + 50].mean())
-        print(f"  step {idx+1:2d}/15: exp = {e:8.1f} us -> center 100x100 ROI mean = {roi_mean:6.1f} DN")
+        ar, br = a[roi].astype(float), b[roi].astype(float)
+        roi_mean = float(((ar + br) / 2.0).mean())
+        roi_tn = float((ar - br).std() / np.sqrt(2.0))
+        roi_sp = float(((ar + br) / 2.0).std())
+        print(f"  step {idx+1:2d}/15: exp = {e:8.1f} us -> ROI mean = {roi_mean:6.1f} DN, tn = {roi_tn:5.2f} DN, sp = {roi_sp:5.2f} DN")
+    if float(np.asarray(A[-1])[roi].mean()) < 0.75 * fs:
+        print(f"  WARNING: max step only reached {float(np.asarray(A[-1])[roi].mean()):.1f} / {fs:.0f} DN (did not saturate). Increase lighting or max exposure.")
     input("Cap the lens, then press Enter: ")
     dA, dB = pair(exps_us[0])
     close_cam()
@@ -419,10 +450,13 @@ def menu(clk40=True):
                 referee()
             elif choice in ("5", "sweep"):
                 close_cam()
-                s_min = input("  Min exposure in us [default 50]: ").strip() or "50"
-                s_max = input("  Max exposure in us [default 20000]: ").strip() or "20000"
+                s_min = input("  Min exposure in us [default 80]: ").strip() or "80"
+                s_max = input("  Max exposure in us (or 'auto' to find saturation) [default auto]: ").strip() or "auto"
                 s_port = input("  Port ('par' for 10-bit parallel, 'lvds' for 12-bit LVDS) [default par]: ").strip() or "par"
-                sweep(np.geomspace(float(s_min), float(s_max), 15), port=s_port)
+                if s_max.lower() == "auto":
+                    sweep([float(s_min)], port=s_port, auto_max=True)
+                else:
+                    sweep(np.geomspace(float(s_min), float(s_max), 15), port=s_port)
             elif choice in ("6", "analyze"):
                 s_lux = input("  Measured target illuminance in lux [default 350]: ").strip() or "350"
                 s_fnum = input("  Lens f-number [default 2.8]: ").strip() or "2.8"
