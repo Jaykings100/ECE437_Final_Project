@@ -116,32 +116,36 @@ class Part2System:
     # ------------------------------------------------------------------
     # Single-transaction I2C master (u_i2c, active when sequencer owns=0)
     # ------------------------------------------------------------------
-    def i2c_xfer(self, bus, addr7, reg, write=False, data=0, nbytes=1, timeout=0.2):
+    def i2c_xfer(self, bus, addr7, reg, write=False, data=0, nbytes=1, timeout=0.2, retries=2):
         sad_w = (addr7 & 0x7F) << 1
         p1 = sad_w | ((bus & 1) << 8)
         p2 = (reg & 0xFF) | ((data & 0xFF) << 8) | ((1 if write else 0) << 16)
         p3 = max(1, min(4, int(nbytes)))
-        self.cam.wire_in(EP_PARAM1, p1)
-        self.cam.wire_in(EP_PARAM2, p2)
-        self.cam.wire_in(EP_PARAM3, p3)
-        self.cam.trigger(0)
-        t0 = time.perf_counter()
-        while True:
-            st = self.cam.wire_out(EP_STATUS)
-            if (st & 2) and not (st & 1):
-                break
-            if time.perf_counter() - t0 > timeout:
-                raise TimeoutError(f"I2C timeout bus={bus} addr=0x{addr7:02X} reg=0x{reg:02X} status=0x{st:08X}")
-            time.sleep(0.0002)
-        r0, r1, r2 = self.cam.wire_outs(EP_RESULT0, EP_RESULT1, EP_RESULT2)
-        acks = r0 & 0xF
-        if acks or (st & 4):
-            raise RuntimeError(
+        last_err = None
+        for attempt in range(retries + 1):
+            self.cam.wire_in(EP_PARAM1, p1)
+            self.cam.wire_in(EP_PARAM2, p2)
+            self.cam.wire_in(EP_PARAM3, p3)
+            self.cam.trigger(0)
+            t0 = time.perf_counter()
+            while True:
+                st = self.cam.wire_out(EP_STATUS)
+                if (st & 2) and not (st & 1):
+                    break
+                if time.perf_counter() - t0 > timeout:
+                    raise TimeoutError(f"I2C timeout bus={bus} addr=0x{addr7:02X} reg=0x{reg:02X} status=0x{st:08X}")
+                time.sleep(0.0002)
+            r0, r1, r2 = self.cam.wire_outs(EP_RESULT0, EP_RESULT1, EP_RESULT2)
+            acks = r0 & 0xF
+            if not acks and not (st & 4):
+                # First received byte is in r1[31:24]
+                out = [(r1 >> (24 - 8 * i)) & 0xFF for i in range(p3)]
+                return out, r2
+            last_err = RuntimeError(
                 f"I2C NACK/err bus={bus} addr=0x{addr7:02X} reg=0x{reg:02X} acks=0x{acks:X} st=0x{st:08X}"
             )
-        # First received byte is in r1[31:24]
-        out = [(r1 >> (24 - 8 * i)) & 0xFF for i in range(p3)]
-        return out, r2
+            time.sleep(0.002)
+        raise last_err
 
     def i2c_write(self, bus, addr7, reg, val):
         self.i2c_xfer(bus, addr7, reg, write=True, data=val, nbytes=1)
@@ -261,6 +265,11 @@ class Part2System:
         self.seq_running = True
 
     def seq_stop(self):
+        # Clear enable first while keeping bus ownership briefly so any in-flight I2C
+        # transaction finishes cleanly with its STOP condition before releasing the buses.
+        if self.seq_running:
+            self.cam.wire_in(EP_SEQ_CTRL, 0x06)
+            time.sleep(0.003)
         self.cam.wire_in(EP_SEQ_CTRL, 0)
         self.seq_running = False
 

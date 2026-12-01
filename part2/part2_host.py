@@ -4,7 +4,7 @@ Usage:
     python part2_host.py                  -> interactive menu
     python part2_host.py run30s           -> Part 2a: 30 s simultaneous 6-sensor + >=350 fps camera run
     python part2_host.py temp100          -> Part 2a: 100 Hz ADT7420 oversampling experiment
-    python part2_host.py live2a           -> Part 2a: live 6-sensor + rate display
+    python part2_host.py live2a [sec] [ms] -> Part 2a: live camera video + 6-sensor dashboard
     python part2_host.py bus              -> Part 2a: I2C bus rise-time/capacitance spec analysis
     python part2_host.py actuator         -> Part 2b: repeatable PWM burst & backlash characterization
     python part2_host.py repeat           -> Part 2b: run one single repeatable PWM burst command
@@ -16,6 +16,7 @@ import os
 import sys
 import time
 import math
+import threading
 
 try:
     import numpy as np
@@ -241,59 +242,189 @@ def run_part2a_temp100hz(duration_s=5.0, tick_div=168):
     analyze_2a(run_path=os.path.join(HERE, "part2a_run30s.npz"), temp100_path=out_npz)
 
 
-def run_part2a_live(duration_s=20.0, tick_div=168):
-    """Live display showing every sensor value with its measured rate while camera runs."""
-    print(f"\nLive 6-sensor + camera timeline display ({duration_s:.0f} s, Ctrl+C to stop early)...")
+def run_part2a_live(duration_s=0.0, tick_div=168, exposure_ms=None, auto_contrast=True):
+    """Live GUI streaming camera video + all 6 I2C sensor values & measured rates simultaneously.
+
+    Architecture:
+      - A dedicated USB reader thread continuously drains BTPipeOut 0xA1 (40 MHz LVDS camera)
+        and PipeOut 0xA2 (6-sensor sequencer + frame markers) so GUI rendering never stalls
+        the 3-slot DDR3 ring (~435 fps delivered at short exposure, 0 dropped telemetry records).
+      - The main thread unpacks only the latest raw frame (~25 Hz) and updates a live window
+        showing the camera image on the left and all 6 sensor readings + rates on the right.
+    duration_s == 0.0 runs continuously until the window is closed (or Ctrl+C).
+    """
+    exp_desc = f"{exposure_ms:.2f} ms" if exposure_ms is not None else "0.08 ms (full ~438 fps)"
+    print(f"\nLive camera + 6-sensor dashboard (exposure={exp_desc}; close window or Ctrl+C to stop)...")
+
     with Part2System() as sys2:
         sys2.init_all_sensors(verbose=True)
-        sys2.cam.acq_start(rows=H, skip=0, exposure=10, free_run=True, clk40=True)
+        if exposure_ms is not None:
+            sys2.cam.acq_start(rows=H, skip=0, exposure_ms=exposure_ms, free_run=True, clk40=True)
+        else:
+            sys2.cam.acq_start(rows=H, skip=0, exposure=10, free_run=True, clk40=True)
         sys2.cam.stream_on()
         fb = sys2.cam.frame_blocks(H) * 1024
-        chunk = 16
+        if exposure_ms is None or exposure_ms <= 2.0:
+            chunk = 16
+        elif exposure_ms <= 8.0:
+            chunk = 4
+        else:
+            chunk = 1
         buf = bytearray(chunk * fb)
         sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
+        sys2.cam.cam_trigger(T_CLEAR)
         sys2.seq_start(own0=True, own1=True, frame_markers=True, motor_markers=False, tick_div=tick_div)
 
-        latest = {}
-        ts_hist = {i: [] for i in range(7)}
-        err_cnt = {i: 0 for i in range(7)}
-        t0 = time.perf_counter()
-        t_show = t0
-        try:
-            while time.perf_counter() - t0 < duration_s:
-                sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
-                for sid, seq, ln, flags, ts, w2, w3 in sys2.drain_records(1024):
-                    if sid < 7:
-                        ts_hist[sid].append(ts * TS_TICK_S)
-                        if len(ts_hist[sid]) > 1000:
-                            ts_hist[sid] = ts_hist[sid][-1000:]
-                        if flags != 0:
-                            err_cnt[sid] += 1
-                        else:
-                            latest[sid] = sys2.decode_payload(sid, w2, w3)
-                now = time.perf_counter()
-                if now - t_show >= 1.0:
-                    t_show = now
+        lock = threading.Lock()
+        stop_ev = threading.Event()
+        shared = {
+            "latest_raw": None,
+            "latest_vals": {},
+            "rates": {i: 0.0 for i in range(7)},
+            "err_cnt": {i: 0 for i in range(7)},
+            "cam_frames": 0,
+            "seq_dropped": 0,
+            "t0": time.perf_counter(),
+            "exc": None,
+        }
+
+        def _usb_reader():
+            ts_hist = {i: [] for i in range(7)}
+            local_vals = {}
+            local_err = {i: 0 for i in range(7)}
+            n_frames = 0
+            try:
+                while not stop_ev.is_set():
+                    rc = sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
+                    if rc < 0:
+                        raise RuntimeError(f"BTPipeOut read failed ({rc})")
+                    n_frames += chunk
+                    raw_last = bytes(buf[(chunk - 1) * fb:chunk * fb])
+                    recs = sys2.drain_records(1024)
+                    for sid, seq, ln, flags, ts, w2, w3 in recs:
+                        if sid < 7:
+                            ts_hist[sid].append(ts * TS_TICK_S)
+                            if len(ts_hist[sid]) > 1200:
+                                ts_hist[sid] = ts_hist[sid][-1200:]
+                            if flags != 0:
+                                local_err[sid] += 1
+                            else:
+                                local_vals[sid] = sys2.decode_payload(sid, w2, w3)
                     st = sys2.seq_status()
-                    print(f"\n--- Live Timeline t={now-t0:5.1f}s | FIFO dropped={st['dropped']} ---")
+                    rates = {}
                     for sid in range(7):
                         th = ts_hist[sid]
-                        rate = (len(th) - 1) / (th[-1] - th[0]) if len(th) >= 2 and th[-1] > th[0] else 0.0
-                        v = latest.get(sid, {})
-                        if sid == 0:   vstr = f"{v.get('temp_c', float('nan')):6.2f} degC"
-                        elif sid == 1: vstr = f"{v.get('rh_pct', float('nan')):5.1f} %RH, {v.get('temp_c', float('nan')):5.1f} C"
-                        elif sid == 2: vstr = f"{v.get('press_hpa', float('nan')):7.2f} hPa, {v.get('temp_c', float('nan')):5.1f} C"
-                        elif sid == 3: vstr = f"CH1={v.get('ch1_pf', float('nan')):5.3f} pF, CH2={v.get('ch2_pf', float('nan')):5.3f} pF"
-                        elif sid == 4: vstr = f"({v.get('mx_g',0):+.3f}, {v.get('my_g',0):+.3f}, {v.get('mz_g',0):+.3f}) G"
-                        elif sid == 5: vstr = f"({v.get('ax_g',0):+.3f}, {v.get('ay_g',0):+.3f}, {v.get('az_g',0):+.3f}) g  tilt={v.get('tilt_xz_deg',0):+.1f} deg"
-                        else:          vstr = f"frame #{v.get('frame_count', 0)}"
-                        print(f"  ID {sid} {SENSORS[sid]['name']:14s}: {rate:6.2f} Hz (err={err_cnt[sid]}) | {vstr}")
+                        rates[sid] = (len(th) - 1) / (th[-1] - th[0]) if len(th) >= 2 and th[-1] > th[0] else 0.0
+                    with lock:
+                        shared["latest_raw"] = raw_last
+                        shared["latest_vals"] = dict(local_vals)
+                        shared["rates"] = rates
+                        shared["err_cnt"] = dict(local_err)
+                        shared["cam_frames"] = n_frames
+                        shared["seq_dropped"] = st["dropped"]
+            except Exception as e:
+                with lock:
+                    shared["exc"] = e
+                stop_ev.set()
+
+        reader = threading.Thread(target=_usb_reader, daemon=True)
+        reader.start()
+
+        plt.ion()
+        fig = plt.figure(figsize=(12.2, 5.6))
+        gs = fig.add_gridspec(1, 2, width_ratios=[1.55, 1.0])
+        ax_img = fig.add_subplot(gs[0, 0])
+        ax_txt = fig.add_subplot(gs[0, 1])
+        im = ax_img.imshow(np.zeros((H, W), dtype=np.uint16), cmap="gray", vmin=0, vmax=4095)
+        ax_img.set_xlabel("Column (px)")
+        ax_img.set_ylabel("Row (px)")
+        ax_txt.axis("off")
+        txt_box = ax_txt.text(
+            0.02, 0.96, "Starting stream...", va="top", ha="left",
+            family="monospace", fontsize=9.5,
+            bbox=dict(boxstyle="round,pad=0.6", facecolor="#f8fafc", edgecolor="#cbd5e1"),
+        )
+        if fig.canvas.manager is not None and hasattr(fig.canvas.manager, "set_window_title"):
+            fig.canvas.manager.set_window_title("Part 2 Live Camera + 6-Sensor Timeline (close window to stop)")
+        fig.tight_layout()
+
+        t_start = time.perf_counter()
+        try:
+            while not stop_ev.is_set() and plt.fignum_exists(fig.number):
+                elapsed = time.perf_counter() - t_start
+                if duration_s > 0.0 and elapsed >= duration_s:
+                    break
+                with lock:
+                    raw_frame = shared["latest_raw"]
+                    vals = dict(shared["latest_vals"])
+                    rates = dict(shared["rates"])
+                    errs = dict(shared["err_cnt"])
+                    cam_n = shared["cam_frames"]
+                    seq_drop = shared["seq_dropped"]
+                    exc = shared["exc"]
+                if exc is not None:
+                    raise exc
+                if raw_frame is not None:
+                    raw8 = np.frombuffer(raw_frame, dtype=np.uint8)
+                    img = sys2.cam.unpack_frame(raw8, H)
+                    im.set_data(img)
+                    if auto_contrast:
+                        lo = float(np.percentile(img[::4, ::4], 1))
+                        hi = float(np.percentile(img[::4, ::4], 99))
+                        im.set_clim(lo, max(hi, lo + 64.0))
+                    cam_fps = cam_n / max(elapsed, 1e-6)
+                    ax_img.set_title(
+                        f"CMV300 40 MHz LVDS Live ({W}x{H}) | {cam_fps:.1f} fps delivered | mean {float(img.mean()):.1f} DN"
+                    )
+
+                    lines = [
+                        f"COMMON HARDWARE TIMELINE (t = {elapsed:5.1f} s)",
+                        f"Camera delivered : {cam_fps:6.1f} fps  ({cam_n} frames)",
+                        f"Telemetry FIFO   : dropped = {seq_drop}, ACK err = {sum(errs.values())}",
+                        "-" * 49,
+                        f"{'Sensor':14s} {'Meas Hz':>7s} {'Tgt Hz':>7s}  Value",
+                        "-" * 49,
+                    ]
+                    for sid in range(7):
+                        v = vals.get(sid, {})
+                        r_hz = rates.get(sid, 0.0)
+                        tgt = SENSORS[sid]["target_hz"] if sid < 6 else cam_fps
+                        if sid == 0:   vstr = f"{v.get('temp_c', float('nan')):6.2f} C"
+                        elif sid == 1: vstr = f"{v.get('rh_pct', float('nan')):5.1f} %RH"
+                        elif sid == 2: vstr = f"{v.get('press_hpa', float('nan')):7.2f} hPa"
+                        elif sid == 3: vstr = f"{v.get('ch1_pf', float('nan')):4.2f}/{v.get('ch2_pf', float('nan')):4.2f} pF"
+                        elif sid == 4: vstr = f"{v.get('mag_g', float('nan')):5.3f} G"
+                        elif sid == 5: vstr = f"({v.get('ax_g',0):+.2f},{v.get('ay_g',0):+.2f},{v.get('az_g',0):+.2f})g"
+                        else:          vstr = f"#{v.get('frame_count', 0)}"
+                        lines.append(f"{SENSORS[sid]['name']:14s} {r_hz:7.2f} {tgt:7.2f}  {vstr}")
+                    if 5 in vals:
+                        lines.append("-" * 49)
+                        lines.append(
+                            f"Accel tilt XZ={vals[5].get('tilt_xz_deg', 0):+6.1f} deg | "
+                            f"YZ={vals[5].get('tilt_yz_deg', 0):+6.1f} deg"
+                        )
+                    txt_box.set_text("\n".join(lines))
+                plt.pause(0.03)
         except KeyboardInterrupt:
             pass
         finally:
+            elapsed_final = max(time.perf_counter() - t_start, 1e-6)
+            stop_ev.set()
+            reader.join(timeout=2.0)
+            with lock:
+                fin_frames = shared["cam_frames"]
+                fin_drop = shared["seq_dropped"]
+                fin_errs = sum(shared["err_cnt"].values())
             sys2.seq_stop()
             sys2.cam.stream_off()
             sys2.cam.acq_stop()
+            plt.ioff()
+            plt.close(fig)
+            print(
+                f"Live stream stopped after {elapsed_final:.1f} s | "
+                f"camera={fin_frames / elapsed_final:.1f} fps ({fin_frames} frames) | "
+                f"seq_dropped={fin_drop} | ACK_err={fin_errs}"
+            )
 
 
 # ==============================================================================
@@ -312,7 +443,7 @@ def run_actuator_characterization(axis="x", pwm_hz=20000.0):
     """Apply repeatable PWM bursts in both directions (same-direction & reversals), measure fixed-reference
     image displacement and settled accelerometer angle, and save part2b_actuator.npz."""
     print("\nPart 2b Actuator Characterization:")
-    print("  Ensure bench supply is set to TA-specified voltage/current limit, arm starts near mid-travel,")
+    print("  Ensure bench supply is set to specified voltage/current limit, arm starts near mid-travel,")
     print("  and a textured static scene is visible in the camera frame.")
     axis = (input(f"  Controlled image axis ('x' horizontal or 'y' vertical) [default {axis}]: ").strip().lower() or axis)
     s_reps = input("  Repeats per condition [default 3]: ").strip() or "3"
@@ -642,7 +773,7 @@ def menu():
         print("=" * 76)
         print("  [1] Part 2a - 30-Second Simultaneous Run (6 Sensors + >=350 fps Camera)")
         print("  [2] Part 2a - 100 Hz ADT7420 Temperature Oversampling Experiment")
-        print("  [3] Part 2a - Live 6-Sensor + Frame-Marker Rate Display")
+        print("  [3] Part 2a - Live Camera Video + 6-Sensor Dashboard (live2a)")
         print("  [4] Part 2a - I2C Bus Speed vs. Specification Analysis")
         print("  [5] Part 2b - Actuator Characterization (Both Directions + Backlash)")
         print("  [r] Part 2b - Run One Single Repeatable PWM Burst Command")
@@ -658,8 +789,9 @@ def menu():
             elif ch == "2":
                 run_part2a_temp100hz(5.0)
             elif ch == "3":
-                s_t = input("  Duration in seconds [default 20]: ").strip() or "20"
-                run_part2a_live(float(s_t))
+                s_exp = input("  Exposure in ms (Enter for 0.08 ms full ~438 fps, or e.g. 5 for brighter indoor video): ").strip()
+                exp_ms = float(s_exp) if s_exp else None
+                run_part2a_live(duration_s=0.0, exposure_ms=exp_ms)
             elif ch == "4":
                 print_bus_spec_analysis(150.0)
             elif ch == "5":
@@ -699,7 +831,9 @@ if __name__ == "__main__":
     elif cmd == "temp100":
         run_part2a_temp100hz(5.0)
     elif cmd == "live2a":
-        run_part2a_live(float(sys.argv[2]) if len(sys.argv) > 2 else 20.0)
+        dur = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+        exp = float(sys.argv[3]) if len(sys.argv) > 3 else None
+        run_part2a_live(duration_s=dur, exposure_ms=exp)
     elif cmd == "bus":
         print_bus_spec_analysis(150.0)
     elif cmd == "actuator":
