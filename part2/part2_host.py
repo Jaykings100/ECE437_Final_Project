@@ -1,0 +1,715 @@
+"""part2_host.py - Interactive menu & CLI for ECE 437 Final Project Part 2: The System.
+
+Usage:
+    python part2_host.py                  -> interactive menu
+    python part2_host.py run30s           -> Part 2a: 30 s simultaneous 6-sensor + >=350 fps camera run
+    python part2_host.py temp100          -> Part 2a: 100 Hz ADT7420 oversampling experiment
+    python part2_host.py live2a           -> Part 2a: live 6-sensor + rate display
+    python part2_host.py bus              -> Part 2a: I2C bus rise-time/capacitance spec analysis
+    python part2_host.py actuator         -> Part 2b: repeatable PWM burst & backlash characterization
+    python part2_host.py repeat           -> Part 2b: run one single repeatable PWM burst command
+    python part2_host.py track [trial]    -> Part 2b: closed-loop bright-target tracking + live display
+    python part2_host.py latency          -> Part 2b: common-clock loop latency measurement
+    python part2_host.py analyze          -> run offline Part 2a & 2b analysis + plots
+"""
+import os
+import sys
+import time
+import math
+
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    _p314 = r"C:\Program Files\Python314\python.exe"
+    if os.path.exists(_p314) and os.path.normcase(sys.executable) != os.path.normcase(_p314):
+        import subprocess
+        raise SystemExit(subprocess.call([_p314, *sys.argv]))
+    raise
+
+import matplotlib
+if "MPLBACKEND" not in os.environ and not sys.stdout.isatty():
+    matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(ROOT, "python"))
+
+from part2_system import Part2System, SENSORS, TS_TICK_S, OK_CLK_HZ
+from part2_analysis import analyze_2a, analyze_2b, print_bus_spec_analysis
+from cmv300 import EP_BTPIPE, T_CLEAR
+
+W, H = 648, 488
+
+
+# ==============================================================================
+# Image Processing Helpers (Part 2b: Phase Correlation & Bright Target Detector)
+# ==============================================================================
+def phase_shift_px(img_ref, img_cur):
+    """Sub-pixel 2D translation (dx, dy) in pixels between two images via FFT phase correlation.
+    Positive dx means scene shifted right; positive dy means scene shifted down."""
+    a = img_ref.astype(np.float64)
+    b = img_cur.astype(np.float64)
+    # Remove mean and apply Hann window to suppress border leakage
+    wy = np.hanning(a.shape[0])[:, None]
+    wx = np.hanning(a.shape[1])[None, :]
+    win = wy * wx
+    a = (a - a.mean()) * win
+    b = (b - b.mean()) * win
+    fa = np.fft.rfft2(a)
+    fb = np.fft.rfft2(b)
+    cps = fb * np.conj(fa)
+    mag = np.abs(cps)
+    cps /= np.maximum(mag, 1e-12)
+    corr = np.fft.irfft2(cps, s=a.shape)
+    iy, ix = np.unravel_index(np.argmax(corr), corr.shape)
+    h, w = a.shape
+    # Parabolic sub-pixel peak refinement
+    def _sub(idx, n, arr1d):
+        p = arr1d[(idx - 1) % n]
+        c = arr1d[idx]
+        q = arr1d[(idx + 1) % n]
+        denom = (p - 2.0 * c + q)
+        delta = 0.5 * (p - q) / denom if abs(denom) > 1e-12 else 0.0
+        val = idx + np.clip(delta, -0.5, 0.5)
+        if val > n / 2.0:
+            val -= n
+        return float(val)
+
+    dy = _sub(iy, h, corr[:, ix])
+    dx = _sub(ix, w, corr[iy, :])
+    peak_ratio = float(corr[iy, ix] / (corr.std() + 1e-12))
+    return dx, dy, peak_ratio
+
+
+def detect_bright_target(img, prev_xy=None, min_contrast=180.0, min_peak=400.0,
+                         min_area=4, max_area=4000, max_jump_px=None):
+    """Detect a bright target (LED / flashlight / bright marker) while rejecting background motion.
+
+    How background motion is rejected as the camera turns:
+      1. Uses a robust per-frame background floor (median + 95th percentile of the frame)
+         and requires the peak to exceed BOTH an absolute brightness floor (min_peak) AND
+         an adaptive contrast margin (bg_p95 + min_contrast), so ordinary lab furniture/walls
+         moving across the field of view never trigger a false detection.
+      2. Computes the intensity-weighted centroid strictly inside a local 31x31 window around
+         the brightest pixel above threshold (peak - 0.35*(peak - bg_med)), so distant bright
+         reflections cannot pull the centroid off the target.
+      3. Enforces area bounds (rejecting hot single pixels < min_area and washed-out glare > max_area)
+         and optional temporal continuity gating around prev_xy.
+    Returns: (valid:bool, cx:float, cy:float, peak:float, area:int, snr:float)
+    """
+    f = img.astype(np.float32)
+    bg_med = float(np.median(f[::4, ::4]))
+    bg_p95 = float(np.percentile(f[::4, ::4], 95))
+    bg_mad = float(np.median(np.abs(f[::4, ::4] - bg_med))) + 1.0
+
+    # Find peak pixel (if continuity gate is active, prefer brightest within search radius first)
+    iy, ix = np.unravel_index(np.argmax(f), f.shape)
+    peak = float(f[iy, ix])
+    contrast = peak - bg_p95
+    snr = (peak - bg_med) / (1.4826 * bg_mad)
+
+    if peak < min_peak or contrast < min_contrast:
+        return False, np.nan, np.nan, peak, 0, snr
+
+    # Local 31x31 window around peak for clean intensity-weighted centroid
+    r = 15
+    y0, y1 = max(0, iy - r), min(f.shape[0], iy + r + 1)
+    x0, x1 = max(0, ix - r), min(f.shape[1], ix + r + 1)
+    patch = f[y0:y1, x0:x1]
+    thr = bg_med + 0.50 * (peak - bg_med)
+    mask = patch >= thr
+    area = int(mask.sum())
+    if area < min_area or area > max_area:
+        return False, np.nan, np.nan, peak, area, snr
+
+    w = np.where(mask, patch - thr, 0.0)
+    wsum = float(w.sum())
+    if wsum <= 0.0:
+        return False, np.nan, np.nan, peak, area, snr
+
+    ys, xs = np.mgrid[y0:y1, x0:x1]
+    cx = float((xs * w).sum() / wsum)
+    cy = float((ys * w).sum() / wsum)
+
+    if prev_xy is not None and max_jump_px is not None:
+        if math.hypot(cx - prev_xy[0], cy - prev_xy[1]) > max_jump_px:
+            return False, cx, cy, peak, area, snr
+    return True, cx, cy, peak, area, snr
+
+
+# ==============================================================================
+# PART 2a: SIX SENSORS, ONE TIMELINE
+# ==============================================================================
+def run_part2a_30s(duration_s=30.0, tick_div=168, exposure_lines=10):
+    """Run all 6 I2C sensors at max rate while streaming 648x488 LVDS camera >= 350 fps for 30 s."""
+    scl_khz = OK_CLK_HZ / (4.0 * tick_div) / 1e3
+    print(f"\nStarting Part 2a {duration_s:.0f} s simultaneous run (SCL = {scl_khz:.1f} kHz, 40 MHz LVDS camera)...")
+    with Part2System() as sys2:
+        sys2.cam.warn_if_usb2()
+        sys2.init_all_sensors(verbose=True)
+
+        # Start 40 MHz LVDS camera streaming
+        sys2.cam.acq_start(rows=H, skip=0, exposure=exposure_lines, free_run=True, clk40=True)
+        sys2.cam.stream_on()
+        fb = sys2.cam.frame_blocks(H) * 1024
+        chunk = 16  # 16 frames (~35 ms) per USB read -> leaves plenty of headroom for PipeOut 0xA2 drains
+        buf = bytearray(chunk * fb)
+
+        # Warm-up camera stream, then start sequencer + frame markers on a clean common timeline
+        sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
+        sys2.cam.cam_trigger(T_CLEAR)
+        sys2.seq_start(own0=True, own1=True, frame_markers=True, motor_markers=False, tick_div=tick_div)
+
+        all_recs = []
+        cam_frames = 0
+        t0 = time.perf_counter()
+        t_last_print = t0
+        while True:
+            now = time.perf_counter()
+            if now - t0 >= duration_s:
+                break
+            rc = sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
+            if rc < 0:
+                raise RuntimeError(f"BTPipeOut stream read failed ({rc})")
+            cam_frames += chunk
+            # Drain telemetry FIFO every ~35 ms (holds 1024 records; only ~45 arrive per chunk!)
+            all_recs.extend(sys2.drain_records(1024))
+            if now - t_last_print >= 5.0:
+                t_last_print = now
+                elapsed = now - t0
+                st = sys2.seq_status()
+                print(f"  t={elapsed:5.1f}s | cam={cam_frames/elapsed:5.1f} fps | telemetry={len(all_recs):6d} recs | seq_dropped={st['dropped']}")
+
+        dt = time.perf_counter() - t0
+        # Final drain before stopping
+        all_recs.extend(sys2.drain_records(1024))
+        seq_st = sys2.seq_status()
+        ring_st = sys2.cam.ring_status()
+        sys2.seq_stop()
+        sys2.cam.stream_off()
+        sys2.cam.acq_stop()
+
+    cam_fps = cam_frames / dt
+    arr_sid = np.array([r[0] for r in all_recs], dtype=np.uint8)
+    arr_seq = np.array([r[1] for r in all_recs], dtype=np.uint8)
+    arr_len = np.array([r[2] for r in all_recs], dtype=np.uint8)
+    arr_flg = np.array([r[3] for r in all_recs], dtype=np.uint8)
+    arr_ts  = np.array([r[4] for r in all_recs], dtype=np.uint32)
+    arr_w2  = np.array([r[5] for r in all_recs], dtype=np.uint32)
+    arr_w3  = np.array([r[6] for r in all_recs], dtype=np.uint32)
+
+    out_npz = os.path.join(HERE, "part2a_run30s.npz")
+    np.savez(
+        out_npz,
+        sid=arr_sid, seq=arr_seq, length=arr_len, flags=arr_flg,
+        ts=arr_ts, w2=arr_w2, w3=arr_w3,
+        duration_s=dt, cam_frames=cam_frames, cam_fps=cam_fps,
+        cam_dropped=ring_st["frames_dropped"], seq_dropped=seq_st["dropped"],
+        scl_khz=scl_khz,
+    )
+    print(f"Saved {out_npz} (camera {cam_fps:.1f} fps, cam_dropped={ring_st['frames_dropped']}, seq_dropped={seq_st['dropped']})")
+    analyze_2a(run_path=out_npz, temp100_path=os.path.join(HERE, "part2a_temp100hz.npz"))
+
+
+def run_part2a_temp100hz(duration_s=5.0, tick_div=168):
+    """Set ADT7420 temperature sensor to poll at 100 Hz (override = 100 -> 10.0 ms) and log repeated values."""
+    print(f"\nPolling ADT7420 temperature sensor at 100 Hz for {duration_s:.1f} s...")
+    with Part2System() as sys2:
+        sys2.init_all_sensors(verbose=False)
+        sys2.seq_start(own0=True, own1=False, frame_markers=False, motor_markers=False,
+                       overrides={0: 100}, tick_div=tick_div)
+        t0 = time.perf_counter()
+        recs = []
+        while time.perf_counter() - t0 < duration_s:
+            recs.extend(sys2.drain_records(512))
+            time.sleep(0.01)
+        recs.extend(sys2.drain_records(512))
+        sys2.seq_stop()
+
+        ts_list, raw_list = [], []
+        for sid, seq, ln, flags, ts, w2, w3 in recs:
+            if sid == 0 and flags == 0:
+                dec = sys2.decode_payload(0, w2, w3)
+                ts_list.append(ts)
+                raw_list.append(dec["raw"])
+
+    out_npz = os.path.join(HERE, "part2a_temp100hz.npz")
+    np.savez(out_npz, ts=np.array(ts_list, dtype=np.uint32), raw=np.array(raw_list, dtype=np.int16))
+    print(f"Saved {out_npz} ({len(raw_list)} ADT7420 samples)")
+    analyze_2a(run_path=os.path.join(HERE, "part2a_run30s.npz"), temp100_path=out_npz)
+
+
+def run_part2a_live(duration_s=20.0, tick_div=168):
+    """Live display showing every sensor value with its measured rate while camera runs."""
+    print(f"\nLive 6-sensor + camera timeline display ({duration_s:.0f} s, Ctrl+C to stop early)...")
+    with Part2System() as sys2:
+        sys2.init_all_sensors(verbose=True)
+        sys2.cam.acq_start(rows=H, skip=0, exposure=10, free_run=True, clk40=True)
+        sys2.cam.stream_on()
+        fb = sys2.cam.frame_blocks(H) * 1024
+        chunk = 16
+        buf = bytearray(chunk * fb)
+        sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
+        sys2.seq_start(own0=True, own1=True, frame_markers=True, motor_markers=False, tick_div=tick_div)
+
+        latest = {}
+        ts_hist = {i: [] for i in range(7)}
+        err_cnt = {i: 0 for i in range(7)}
+        t0 = time.perf_counter()
+        t_show = t0
+        try:
+            while time.perf_counter() - t0 < duration_s:
+                sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
+                for sid, seq, ln, flags, ts, w2, w3 in sys2.drain_records(1024):
+                    if sid < 7:
+                        ts_hist[sid].append(ts * TS_TICK_S)
+                        if len(ts_hist[sid]) > 1000:
+                            ts_hist[sid] = ts_hist[sid][-1000:]
+                        if flags != 0:
+                            err_cnt[sid] += 1
+                        else:
+                            latest[sid] = sys2.decode_payload(sid, w2, w3)
+                now = time.perf_counter()
+                if now - t_show >= 1.0:
+                    t_show = now
+                    st = sys2.seq_status()
+                    print(f"\n--- Live Timeline t={now-t0:5.1f}s | FIFO dropped={st['dropped']} ---")
+                    for sid in range(7):
+                        th = ts_hist[sid]
+                        rate = (len(th) - 1) / (th[-1] - th[0]) if len(th) >= 2 and th[-1] > th[0] else 0.0
+                        v = latest.get(sid, {})
+                        if sid == 0:   vstr = f"{v.get('temp_c', float('nan')):6.2f} degC"
+                        elif sid == 1: vstr = f"{v.get('rh_pct', float('nan')):5.1f} %RH, {v.get('temp_c', float('nan')):5.1f} C"
+                        elif sid == 2: vstr = f"{v.get('press_hpa', float('nan')):7.2f} hPa, {v.get('temp_c', float('nan')):5.1f} C"
+                        elif sid == 3: vstr = f"CH1={v.get('ch1_pf', float('nan')):5.3f} pF, CH2={v.get('ch2_pf', float('nan')):5.3f} pF"
+                        elif sid == 4: vstr = f"({v.get('mx_g',0):+.3f}, {v.get('my_g',0):+.3f}, {v.get('mz_g',0):+.3f}) G"
+                        elif sid == 5: vstr = f"({v.get('ax_g',0):+.3f}, {v.get('ay_g',0):+.3f}, {v.get('az_g',0):+.3f}) g  tilt={v.get('tilt_xz_deg',0):+.1f} deg"
+                        else:          vstr = f"frame #{v.get('frame_count', 0)}"
+                        print(f"  ID {sid} {SENSORS[sid]['name']:14s}: {rate:6.2f} Hz (err={err_cnt[sid]}) | {vstr}")
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys2.seq_stop()
+            sys2.cam.stream_off()
+            sys2.cam.acq_stop()
+
+
+# ==============================================================================
+# PART 2b: ACTUATOR CHARACTERIZATION, CLOSED-LOOP TRACKING, LOOP LATENCY
+# ==============================================================================
+def _grab_settled_frame(sys2, n_avg=2, settle_s=0.35):
+    time.sleep(settle_s)
+    # Flush ring slots so we read strictly post-settle frames
+    for _ in range(4):
+        sys2.cam.grab_frame(timeout=2.0)
+    frames = [sys2.cam.grab_frame(timeout=2.0)[0].astype(np.float64) for _ in range(n_avg)]
+    return np.mean(frames, axis=0)
+
+
+def run_actuator_characterization(axis="x", pwm_hz=20000.0):
+    """Apply repeatable PWM bursts in both directions (same-direction & reversals), measure fixed-reference
+    image displacement and settled accelerometer angle, and save part2b_actuator.npz."""
+    print("\nPart 2b Actuator Characterization:")
+    print("  Ensure bench supply is set to TA-specified voltage/current limit, arm starts near mid-travel,")
+    print("  and a textured static scene is visible in the camera frame.")
+    axis = (input(f"  Controlled image axis ('x' horizontal or 'y' vertical) [default {axis}]: ").strip().lower() or axis)
+    s_reps = input("  Repeats per condition [default 3]: ").strip() or "3"
+    n_reps = max(1, int(s_reps))
+
+    # Conditions: (duty 0..255, duration_ms) from gentle (near stiction threshold) up to clear steps
+    conditions = [
+        (70,  15.0),
+        (100, 15.0),
+        (130, 15.0),
+        (130, 30.0),
+        (180, 25.0),
+        (220, 30.0),
+    ]
+
+    rec_dir, rec_duty, rec_dur, rec_disp, rec_rev, rec_acc_deg, rec_pos_idx = [], [], [], [], [], [], []
+    with Part2System() as sys2:
+        sys2.init_all_sensors(verbose=False)
+        sys2.cam.acq_start(rows=H, skip=0, exposure_ms=8.0, free_run=False, clk40=True)
+        actual_hz, _ = sys2.motor_config(pwm_freq_hz=pwm_hz)
+        print(f"  Actual PWM frequency: {actual_hz:.1f} Hz | Testing {len(conditions)} commands x {n_reps} pairs (CW/CCW + reversals)")
+
+        last_dir = None
+        for du, dm in conditions:
+            # Pattern per repeat: CW, CW (same-dir), CCW (reversal), CCW (same-dir) -> stays near mid-travel!
+            seq_dirs = [0, 0, 1, 1]
+            for rep in range(n_reps):
+                for dr in seq_dirs:
+                    is_rev = (last_dir is not None) and (dr != last_dir)
+                    img0 = _grab_settled_frame(sys2, n_avg=2, settle_s=0.25)
+                    acc0 = sys2.read_accel_settled(15)
+                    sys2.motor_burst(dr, du, dm, pwm_freq_hz=pwm_hz, wait=True)
+                    img1 = _grab_settled_frame(sys2, n_avg=2, settle_s=0.35)
+                    acc1 = sys2.read_accel_settled(15)
+                    dx, dy, pr = phase_shift_px(img0, img1)
+                    disp = dx if axis == "x" else dy
+                    d_ang = np.nan
+                    if acc0 and acc1:
+                        d_ang = acc1["tilt_xz_deg"] - acc0["tilt_xz_deg"]
+                        if abs(acc1["tilt_yz_deg"] - acc0["tilt_yz_deg"]) > abs(d_ang):
+                            d_ang = acc1["tilt_yz_deg"] - acc0["tilt_yz_deg"]
+                    rec_dir.append(dr); rec_duty.append(du); rec_dur.append(dm)
+                    rec_disp.append(disp); rec_rev.append(is_rev)
+                    rec_acc_deg.append(d_ang); rec_pos_idx.append(rep)
+                    last_dir = dr
+                    print(f"    rep {rep+1} {'CW ' if dr==0 else 'CCW'} ({'REV ' if is_rev else 'SAME'}) "
+                          f"duty={du:3d} dur={dm:4.1f}ms -> disp={disp:+7.2f} px (dx={dx:+.2f}, dy={dy:+.2f}, acc_d={d_ang:+.2f} deg)")
+        sys2.motor_stop()
+
+    out_npz = os.path.join(HERE, "part2b_actuator.npz")
+    np.savez(
+        out_npz,
+        axis=axis, pwm_hz=actual_hz,
+        direction=np.array(rec_dir, dtype=np.int32),
+        duty=np.array(rec_duty, dtype=np.int32),
+        dur_ms=np.array(rec_dur, dtype=np.float64),
+        disp_px=np.array(rec_disp, dtype=np.float64),
+        is_reversal=np.array(rec_rev, dtype=bool),
+        accel_delta_deg=np.array(rec_acc_deg, dtype=np.float64),
+        rep_idx=np.array(rec_pos_idx, dtype=np.int32),
+    )
+    print(f"Saved {out_npz}")
+    analyze_2b()
+
+
+def run_single_repeat_command():
+    """Execute one repeatable PWM burst and report settled image displacement (live check)."""
+    dr = int(input("  Direction (0=CW, 1=CCW) [default 0]: ").strip() or "0")
+    du = int(input("  Duty (0..255) [default 150]: ").strip() or "150")
+    dm = float(input("  Burst duration in ms [default 25]: ").strip() or "25")
+    with Part2System() as sys2:
+        sys2.init_all_sensors(verbose=False)
+        sys2.cam.acq_start(rows=H, skip=0, exposure_ms=8.0, free_run=False, clk40=True)
+        img0 = _grab_settled_frame(sys2, n_avg=2, settle_s=0.2)
+        acc0 = sys2.read_accel_settled(15)
+        hz = sys2.motor_burst(dr, du, dm, pwm_freq_hz=20000.0, wait=True)
+        img1 = _grab_settled_frame(sys2, n_avg=2, settle_s=0.35)
+        acc1 = sys2.read_accel_settled(15)
+        dx, dy, _ = phase_shift_px(img0, img1)
+        d_ang = (acc1["tilt_xz_deg"] - acc0["tilt_xz_deg"]) if (acc0 and acc1) else float("nan")
+        print(f"  Command: dir={'CW' if dr==0 else 'CCW'}, duty={du}/255 ({du/255*100:.0f}%), dur={dm:.1f} ms, PWM={hz:.0f} Hz")
+        print(f"  Result : dx = {dx:+.2f} px, dy = {dy:+.2f} px, |d_tilt| = {d_ang:+.2f} deg")
+
+
+def run_closed_loop_tracking(trial_name="stationary", axis="x", dir_sign=1,
+                             kp=0.9, min_duty=95, max_duty=210, deadband_px=8.0,
+                             duration_s=15.0, exposure_ms=4.0, show_live=True):
+    """Closed-loop bright-target tracker with live display and full common-clock logging."""
+    print(f"\nClosed-loop tracking trial '{trial_name}' (axis={axis}, dir_sign={dir_sign:+d}, "
+          f"kp={kp}, deadband={deadband_px} px, duration={duration_s:.1f} s)")
+    trav_s = float("nan")
+    if trial_name != "stationary":
+        s_tr = input("  Planned/measured traversal time between marked endpoints in seconds (Enter to time live): ").strip()
+        if s_tr:
+            trav_s = float(s_tr)
+
+    center = (W / 2.0) if axis == "x" else (H / 2.0)
+
+    log_ts, log_seq, log_valid, log_cx, log_cy, log_err = [], [], [], [], [], []
+    log_dir, log_duty, log_peak = [], [], []
+    saved_frames, saved_meta = [], []
+
+    with Part2System() as sys2:
+        sys2.init_all_sensors(verbose=False)
+        sys2.cam.acq_start(rows=H, skip=0, exposure_ms=exposure_ms, free_run=True, clk40=True)
+        sys2.seq_start(own0=False, own1=True, frame_markers=True, motor_markers=True, tick_div=168)
+        sys2.motor_config(pwm_freq_hz=20000.0, watchdog_ms=150)
+
+        fig = ax = im = h_dot = None
+        if show_live:
+            plt.ion()
+            fig, ax = plt.subplots(figsize=(7.5, 5.5))
+            im = ax.imshow(np.zeros((H, W)), cmap="gray", vmin=0, vmax=4095)
+            if axis == "x":
+                ax.axvline(center, color="cyan", ls="--", lw=1.2, label="center")
+            else:
+                ax.axhline(center, color="cyan", ls="--", lw=1.2, label="center")
+            h_dot, = ax.plot([], [], "r+", ms=16, mew=2.2, label="target")
+            ax.legend(loc="upper right")
+            fig.canvas.manager.set_window_title(f"Part 2b Live Tracking - {trial_name} (close window to stop)")
+
+        prev_xy = None
+        t0 = time.perf_counter()
+        t_disp = t0
+        n_eval = 0
+        try:
+            while time.perf_counter() - t0 < duration_s:
+                if show_live and not plt.fignum_exists(fig.number):
+                    break
+                px, info = sys2.cam.grab_frame(timeout=1.0)
+                t_now = time.perf_counter()
+                n_eval += 1
+                valid, cx, cy, peak, area, snr = detect_bright_target(px, prev_xy=prev_xy)
+
+                if valid:
+                    prev_xy = (cx, cy)
+                    coord = cx if axis == "x" else cy
+                    err = coord - center
+                    if abs(err) <= deadband_px:
+                        duty = 0
+                        direction = 0
+                    else:
+                        signed_u = dir_sign * err
+                        direction = 0 if signed_u > 0 else 1
+                        duty = int(min(max_duty, max(min_duty, min_duty + kp * (abs(err) - deadband_px))))
+                else:
+                    err = float("nan")
+                    duty = 0
+                    direction = 0
+
+                sys2.motor_track_cmd(direction, duty, watchdog_ms=150)
+                # Keep telemetry FIFO drained so hardware timestamps stay clean
+                recs = sys2.drain_records(512)
+                last_ts = recs[-1][4] * TS_TICK_S if recs else (t_now - t0)
+
+                log_ts.append(last_ts)
+                log_seq.append(info["seq"])
+                log_valid.append(valid)
+                log_cx.append(cx); log_cy.append(cy)
+                log_err.append(err); log_dir.append(direction); log_duty.append(duty); log_peak.append(peak)
+
+                # Save up to 6 representative frames evenly spaced for post-verification
+                if len(saved_frames) < 6 and (n_eval == 1 or n_eval % max(1, int(duration_s * 15)) == 0):
+                    saved_frames.append(px.copy())
+                    saved_meta.append((info["seq"], valid, cx, cy, err, direction, duty))
+
+                if show_live and (t_now - t_disp >= 0.05):
+                    t_disp = t_now
+                    im.set_data(px)
+                    if valid:
+                        h_dot.set_data([cx], [cy])
+                    else:
+                        h_dot.set_data([], [])
+                    ax.set_title(
+                        f"{trial_name} | err={err:+.1f} px | dir={'CW' if direction==0 else 'CCW'} duty={duty:3d} | "
+                        f"ctrl={n_eval/(t_now-t0):.1f} Hz | {'LOCKED' if valid else 'LOST'}"
+                    )
+                    plt.pause(0.001)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys2.motor_stop()
+            dt = time.perf_counter() - t0
+            rs = sys2.cam.ring_status()
+            cam_fps = 1e6 / rs["frame_period_us"] if rs["frame_period_us"] else n_eval / max(dt, 1e-6)
+            sys2.seq_stop()
+            if show_live:
+                plt.ioff()
+                plt.close(fig)
+
+    out_npz = os.path.join(HERE, f"part2b_trial_{trial_name}.npz")
+    np.savez(
+        out_npz,
+        trial=trial_name, axis=axis, dir_sign=dir_sign,
+        ts_s=np.array(log_ts, dtype=np.float64),
+        seq=np.array(log_seq, dtype=np.int32),
+        valid=np.array(log_valid, dtype=bool),
+        cx=np.array(log_cx, dtype=np.float64),
+        cy=np.array(log_cy, dtype=np.float64),
+        err_px=np.array(log_err, dtype=np.float64),
+        motor_dir=np.array(log_dir, dtype=np.int32),
+        motor_duty=np.array(log_duty, dtype=np.int32),
+        peak=np.array(log_peak, dtype=np.float64),
+        duration_s=dt, traversal_s=trav_s,
+        cam_fps=cam_fps, ctrl_hz=n_eval / max(dt, 1e-6),
+        rep_frames=np.array(saved_frames, dtype=np.uint16),
+        rep_meta=np.array(saved_meta, dtype=np.float64),
+    )
+    print(f"Saved {out_npz} ({n_eval} evaluated frames in {dt:.2f} s = {n_eval/dt:.1f} Hz ctrl, cam {cam_fps:.1f} fps)")
+    analyze_2b()
+
+
+def run_loop_latency(n_trials=8, axis="x", duty=180, dur_ms=40.0):
+    """Measure loop latency in two hardware-timestamped intervals across N repeated target steps:
+      dt1 = first frame showing target change (ID 6 ts) -> first applied motor command (ID 7 ts)
+      dt2 = applied motor command (ID 7 ts) -> first frame showing detectable fixed-reference motion (> 3*sigma).
+    """
+    print(f"\nPart 2b Loop Latency Measurement ({n_trials} trials):")
+    print("  Keep a textured fixed background in view AND a bright target (or step command trigger).")
+    print("  In each trial, turn ON / step the bright target when prompted (or press Enter for software-stepped target).")
+    mode = input("  Trigger mode: [s] automated software-injected target step or [m] manual LED toggle [default s]: ").strip().lower() or "s"
+
+    dt1_list, dt2_list = [], []
+    with Part2System() as sys2:
+        sys2.init_all_sensors(verbose=False)
+        sys2.cam.acq_start(rows=H, skip=0, exposure_ms=3.0, free_run=True, clk40=True)
+        sys2.motor_config(pwm_freq_hz=20000.0, watchdog_ms=150)
+
+        # Measure stationary background shift noise floor (3*sigma motion threshold)
+        base_f = _grab_settled_frame(sys2, n_avg=1, settle_s=0.1)
+        noise_shifts = []
+        for _ in range(10):
+            f_i, _ = sys2.cam.grab_frame(timeout=1.0)
+            dx, dy, _ = phase_shift_px(base_f, f_i)
+            noise_shifts.append(abs(dx if axis == "x" else dy))
+        thresh_px = max(1.0, 3.0 * float(np.std(noise_shifts)) + float(np.mean(noise_shifts)))
+        print(f"  Stationary fixed-reference shift noise: mean={np.mean(noise_shifts):.3f} px, std={np.std(noise_shifts):.3f} px => motion threshold = {thresh_px:.2f} px")
+
+        for k in range(n_trials):
+            dr = k % 2  # alternate CW / CCW to keep arm centered!
+            if mode == "m":
+                input(f"  Trial {k+1}/{n_trials}: turn target OFF, press Enter, then immediately step/turn ON target...")
+            sys2.seq_start(own0=False, own1=True, frame_markers=True, motor_markers=True, tick_div=168)
+            time.sleep(0.05)
+            sys2.drain_records(1024)
+
+            ref_img, _ = sys2.cam.grab_frame(timeout=1.0)
+            # Capture frames until target change is detected (or immediately in software-step mode)
+            t_frame_change = None
+            t_cmd_applied = None
+            t_first_motion = None
+            recs_all = []
+
+            if mode == "m":
+                t_wait0 = time.perf_counter()
+                while time.perf_counter() - t_wait0 < 5.0:
+                    px, _ = sys2.cam.grab_frame(timeout=1.0)
+                    recs_now = sys2.drain_records(512)
+                    recs_all.extend(recs_now)
+                    valid, cx, cy, *_ = detect_bright_target(px)
+                    if valid:
+                        f_ts = [r[4] * TS_TICK_S for r in recs_now if r[0] == 6]
+                        t_frame_change = f_ts[-1] if f_ts else None
+                        sys2.motor_burst(dr, duty, dur_ms, wait=False)
+                        break
+            else:
+                # Software-injected step on the exact captured frame boundary
+                px, _ = sys2.cam.grab_frame(timeout=1.0)
+                recs_now = sys2.drain_records(512)
+                recs_all.extend(recs_now)
+                f_ts = [r[4] * TS_TICK_S for r in recs_now if r[0] == 6]
+                t_frame_change = f_ts[-1] if f_ts else None
+                sys2.motor_burst(dr, duty, dur_ms, wait=False)
+
+            # Now monitor consecutive frames for the first detectable background shift > thresh_px
+            t_mon0 = time.perf_counter()
+            while time.perf_counter() - t_mon0 < 0.5:
+                px, _ = sys2.cam.grab_frame(timeout=1.0)
+                recs_now = sys2.drain_records(512)
+                recs_all.extend(recs_now)
+                if t_cmd_applied is None:
+                    m_ts = [r[4] * TS_TICK_S for r in recs_all if r[0] == 7]
+                    if m_ts:
+                        t_cmd_applied = m_ts[0]
+                dx, dy, _ = phase_shift_px(ref_img, px)
+                shift = abs(dx if axis == "x" else dy)
+                if shift >= thresh_px and t_first_motion is None:
+                    f_ts = [r[4] * TS_TICK_S for r in recs_now if r[0] == 6]
+                    if f_ts:
+                        t_first_motion = f_ts[-1]
+                    break
+            sys2.motor_stop()
+            sys2.seq_stop()
+
+            if t_frame_change is not None and t_cmd_applied is not None and t_first_motion is not None:
+                dt1 = (t_cmd_applied - t_frame_change) * 1e3
+                dt2 = (t_first_motion - t_cmd_applied) * 1e3
+                if dt1 >= 0 and dt2 >= 0:
+                    dt1_list.append(dt1); dt2_list.append(dt2)
+                    print(f"    trial {k+1:2d}: frame->cmd = {dt1:6.2f} ms, cmd->motion = {dt2:6.2f} ms, total = {dt1+dt2:6.2f} ms")
+                else:
+                    print(f"    trial {k+1:2d}: skipped (timestamp alignment order: dt1={dt1:.2f}, dt2={dt2:.2f})")
+            else:
+                print(f"    trial {k+1:2d}: incomplete (frame={t_frame_change}, cmd={t_cmd_applied}, motion={t_first_motion})")
+            time.sleep(0.3)
+
+    if dt1_list:
+        out_npz = os.path.join(HERE, "part2b_latency.npz")
+        np.savez(
+            out_npz,
+            dt_frame_to_cmd_ms=np.array(dt1_list, dtype=np.float64),
+            dt_cmd_to_motion_ms=np.array(dt2_list, dtype=np.float64),
+            motion_thresh_px=thresh_px,
+            ts_resolution_ns=TS_TICK_S * 1e9,
+        )
+        print(f"Saved {out_npz}")
+        analyze_2b()
+
+
+# ==============================================================================
+# INTERACTIVE MENU
+# ==============================================================================
+def menu():
+    while True:
+        print("\n" + "=" * 76)
+        print("  ECE 437 Final Project - Part 2: The System (Interactive Menu)")
+        print("=" * 76)
+        print("  [1] Part 2a - 30-Second Simultaneous Run (6 Sensors + >=350 fps Camera)")
+        print("  [2] Part 2a - 100 Hz ADT7420 Temperature Oversampling Experiment")
+        print("  [3] Part 2a - Live 6-Sensor + Frame-Marker Rate Display")
+        print("  [4] Part 2a - I2C Bus Speed vs. Specification Analysis")
+        print("  [5] Part 2b - Actuator Characterization (Both Directions + Backlash)")
+        print("  [r] Part 2b - Run One Single Repeatable PWM Burst Command")
+        print("  [6] Part 2b - Closed-Loop Bright-Target Tracking + Live Display")
+        print("  [7] Part 2b - Loop Latency Measurement (Common Hardware Clock)")
+        print("  [8] Analyze & Plot All Saved Part 2a + 2b Datasets (Error Budget)")
+        print("  [q] Quit")
+        print("-" * 76)
+        ch = input("Select an option [1-8, r, q]: ").strip().lower()
+        try:
+            if ch == "1":
+                run_part2a_30s(30.0)
+            elif ch == "2":
+                run_part2a_temp100hz(5.0)
+            elif ch == "3":
+                s_t = input("  Duration in seconds [default 20]: ").strip() or "20"
+                run_part2a_live(float(s_t))
+            elif ch == "4":
+                print_bus_spec_analysis(150.0)
+            elif ch == "5":
+                run_actuator_characterization()
+            elif ch == "r":
+                run_single_repeat_command()
+            elif ch == "6":
+                tname = input("  Trial name ('stationary', 'moving_slow', 'moving_fast') [default stationary]: ").strip() or "stationary"
+                axis = input("  Controlled axis ('x' or 'y') [default x]: ").strip().lower() or "x"
+                sign = int(input("  Motor direction sign (+1 or -1) [default 1]: ").strip() or "1")
+                dur = float(input("  Trial duration in seconds [default 15]: ").strip() or "15")
+                run_closed_loop_tracking(trial_name=tname, axis=axis, dir_sign=sign, duration_s=dur)
+            elif ch == "7":
+                nt = int(input("  Number of step trials [default 8]: ").strip() or "8")
+                axis = input("  Controlled axis ('x' or 'y') [default x]: ").strip().lower() or "x"
+                run_loop_latency(n_trials=nt, axis=axis)
+            elif ch == "8":
+                analyze_2a()
+                analyze_2b()
+            elif ch in ("q", "quit", "exit"):
+                break
+            else:
+                print(f"Unknown option: {ch!r}")
+        except KeyboardInterrupt:
+            print("\nInterrupted; returning to menu...")
+        except Exception as exc:
+            print(f"\nERROR: {exc}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "menu"
+    if cmd == "menu":
+        menu()
+    elif cmd == "run30s":
+        dur = float(sys.argv[2]) if len(sys.argv) > 2 else 30.0
+        run_part2a_30s(dur)
+    elif cmd == "temp100":
+        run_part2a_temp100hz(5.0)
+    elif cmd == "live2a":
+        run_part2a_live(float(sys.argv[2]) if len(sys.argv) > 2 else 20.0)
+    elif cmd == "bus":
+        print_bus_spec_analysis(150.0)
+    elif cmd == "actuator":
+        run_actuator_characterization()
+    elif cmd == "repeat":
+        run_single_repeat_command()
+    elif cmd == "track":
+        tname = sys.argv[2] if len(sys.argv) > 2 else "stationary"
+        run_closed_loop_tracking(trial_name=tname)
+    elif cmd == "latency":
+        run_loop_latency()
+    elif cmd == "analyze":
+        analyze_2a(); analyze_2b()

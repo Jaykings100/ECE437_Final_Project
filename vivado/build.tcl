@@ -97,7 +97,7 @@ puts "Creating frontpanel_0 ..."
 create_ip -name frontpanel -vendor opalkelly.com -library ip -version 1.0 -module_name frontpanel_0
 set_property -dict [list \
     CONFIG.BOARD     $fp_board \
-    CONFIG.WI.COUNT  {12} \
+    CONFIG.WI.COUNT  {14} \
     CONFIG.WI.ADDR_0 {0x00} \
     CONFIG.WI.ADDR_1 {0x01} \
     CONFIG.WI.ADDR_2 {0x02} \
@@ -110,7 +110,9 @@ set_property -dict [list \
     CONFIG.WI.ADDR_9 {0x09} \
     CONFIG.WI.ADDR_10 {0x0A} \
     CONFIG.WI.ADDR_11 {0x0B} \
-    CONFIG.WO.COUNT  {18} \
+    CONFIG.WI.ADDR_12 {0x0C} \
+    CONFIG.WI.ADDR_13 {0x0D} \
+    CONFIG.WO.COUNT  {19} \
     CONFIG.WO.ADDR_0 {0x20} \
     CONFIG.WO.ADDR_1 {0x21} \
     CONFIG.WO.ADDR_2 {0x22} \
@@ -129,6 +131,7 @@ set_property -dict [list \
     CONFIG.WO.ADDR_15 {0x2E} \
     CONFIG.WO.ADDR_16 {0x2F} \
     CONFIG.WO.ADDR_17 {0x30} \
+    CONFIG.WO.ADDR_18 {0x31} \
     CONFIG.TI.COUNT  {2} \
     CONFIG.TI.ADDR_0 {0x40} \
     CONFIG.TI.ADDR_1 {0x41} \

@@ -146,12 +146,21 @@ module SensorBoard_Top (
     input  wire        CVM300_Out3_P, CVM300_Out3_N,
     input  wire        CVM300_Out4_P, CVM300_Out4_N,
     input  wire        CVM300_Out_ctrl_P, CVM300_Out_ctrl_N,
-    input  wire        CVM300_Out_clk_P, CVM300_Out_clk_N   // 150 MHz DDR clock (MRCC pair R4/T4)
+    input  wire        CVM300_Out_clk_P, CVM300_Out_clk_N,  // 150/240 MHz DDR clock (MRCC pair R4/T4)
 `else
     input  wire [9:0]  CVM300_D,
     input  wire        CVM300_Line_valid,
-    input  wire        CVM300_Data_valid
+    input  wire        CVM300_Data_valid,
 `endif
+    // PMOD Port A & B (Digilent Pmod DHB1 dual H-bridge, mirrored on both headers)
+    output wire        PMOD_A1,           // EN1 (Bridge 1 PWM)
+    output wire        PMOD_A2,           // DIR1 (Bridge 1 Direction)
+    output wire        PMOD_A7,           // EN2 (mirrored)
+    output wire        PMOD_A8,           // DIR2 (mirrored)
+    output wire        PMOD_B1,           // EN1 (mirrored)
+    output wire        PMOD_B2,           // DIR1 (mirrored)
+    output wire        PMOD_B7,           // EN2 (mirrored)
+    output wire        PMOD_B8            // DIR2 (mirrored)
 );
 
 `ifdef CMV_LVDS
@@ -213,8 +222,8 @@ module SensorBoard_Top (
     //------------------------------------------------------------------------
     // FrontPanel endpoint wires
     //------------------------------------------------------------------------
-    wire [31:0] wi00, wi01, wi02, wi03, wi04, wi05, wi06, wi07, wi08, wi09, wi0a, wi0b;
-    wire [31:0] wo20, wo21, wo22, wo23, wo24, wo25, wo26, wo27, wo28, wo29, wo2a, wo2b, wo2c, wo2d, wo2e, wo2f, wo30, wo3f;
+    wire [31:0] wi00, wi01, wi02, wi03, wi04, wi05, wi06, wi07, wi08, wi09, wi0a, wi0b, wi0c, wi0d;
+    wire [31:0] wo20, wo21, wo22, wo23, wo24, wo25, wo26, wo27, wo28, wo29, wo2a, wo2b, wo2c, wo2d, wo2e, wo2f, wo30, wo31, wo3f;
     wire [31:0] ti40, ti41, to60, to61;
     wire        poa0_read, poa2_read;
     wire [31:0] poa0_data, poa2_data;
@@ -259,7 +268,7 @@ module SensorBoard_Top (
     // The sensor sequencer (u_seq) takes a bus over when the host sets wi08[1]
     // (bus 0) / wi08[2] (bus 1); u_i2c keeps the other one. Hand-over only
     // with both masters idle (the Python does that).
-    wire seq_own0 = 1'b0, seq_own1 = 1'b0;   // Lab 10: u_i2c owns both buses
+    wire seq_own0, seq_own1;
     wire seq_scl0_low, seq_sda0_low, seq_scl1_low, seq_sda1_low;
     reg  i2c0_scl_low = 1'b0, i2c0_sda_low = 1'b0, i2c1_scl_low = 1'b0, i2c1_sda_low = 1'b0;
     always @(posedge okClk) begin
@@ -276,7 +285,7 @@ module SensorBoard_Top (
     wire i2c_sda_in = bus_sel ? I2C_SDA_1 : I2C_SDA_0;
 
     //------------------------------------------------------------------------
-    // The I2C state machine - hdl/I2C_Transmit.v - THE FILE YOU EDIT.
+    // The I2C state machine - hdl/I2C_Transmit.v (host single-transaction master)
     // TICK_DIVIDE = 252 -> one state every 2.5 us -> SCL = 100 kHz.
     //------------------------------------------------------------------------
     wire [3:0]  i2c_acks;                    // per-frame ACK bits, 1 = NACK
@@ -285,35 +294,87 @@ module SensorBoard_Top (
     wire [63:0] i2c_rx_data;
 
     I2C_Transmit #(.TICK_DIVIDE(252)) u_i2c (
-        .clk       (okClk),
-        .rst       (rst),
-        .start     (start),
-        .tx_byte   (wi01[7:0]),      // param1[7:0] = SAD+W
-        .param2    (wi02),           // register address / write data / write flag
-        .param3    (wi03),           // number of bytes to read
-        .scl_low   (i2c_scl_low),
-        .sda_low   (i2c_sda_low),
-        .scl_in    (i2c_scl_in),
-        .sda_in    (i2c_sda_in),
-        .ACK_frames(i2c_acks),
-        .rx_data   (i2c_rx_data),    // -> result1
-        .busy      (i2c_busy),
-        .done      (i2c_done),
-        .error_bit (i2c_err),
-        .State     (i2c_state)       // -> status[15:8]
+        .clk        (okClk),
+        .rst        (rst),
+        .start      (start),
+        .tx_byte    (wi01[7:0]),      // param1[7:0] = SAD+W
+        .param2     (wi02),           // register address / write data / write flag
+        .param3     (wi03),           // number of bytes to read
+        .tick_div_in(10'd0),
+        .scl_low    (i2c_scl_low),
+        .sda_low    (i2c_sda_low),
+        .scl_in     (i2c_scl_in),
+        .sda_in     (i2c_sda_in),
+        .ACK_frames (i2c_acks),
+        .rx_data    (i2c_rx_data),    // -> result1
+        .busy       (i2c_busy),
+        .done       (i2c_done),
+        .error_bit  (i2c_err),
+        .State      (i2c_state)       // -> status[15:8]
     );
 
     //------------------------------------------------------------------------
-    // The six-sensor scheduler is NOT part of Lab 10 - it is Final Project
-    // Part 2a. Its bus hand-over, its PipeOut and its status word are tied off
-    // so the rest of this top level is unchanged.
+    // Part 2b: Motor PWM + Direction Controller (Digilent Pmod DHB1)
     //------------------------------------------------------------------------
-    assign seq_scl0_low = 1'b0;
-    assign seq_sda0_low = 1'b0;
-    assign seq_scl1_low = 1'b0;
-    assign seq_sda1_low = 1'b0;
-    assign poa2_data    = 32'd0;
-    assign wo30         = 32'd0;
+    wire        motor_en, motor_dir, motor_cmd_pulse;
+    wire [7:0]  motor_cmd_seq;
+    wire [63:0] motor_cmd_payload;
+
+    Motor_Pwm u_motor (
+        .clk         (okClk),
+        .rst         (rst),
+        .wi0c        (wi0c),
+        .wi0d        (wi0d),
+        .trig_go     (ti40[2]),
+        .trig_stop   (ti40[3]),
+        .en_out      (motor_en),
+        .dir_out     (motor_dir),
+        .wo31        (wo31),
+        .cmd_pulse   (motor_cmd_pulse),
+        .cmd_seq     (motor_cmd_seq),
+        .cmd_payload (motor_cmd_payload)
+    );
+
+    assign PMOD_A1 = motor_en;
+    assign PMOD_A2 = motor_dir;
+    assign PMOD_A7 = motor_en;
+    assign PMOD_A8 = motor_dir;
+    assign PMOD_B1 = motor_en;
+    assign PMOD_B2 = motor_dir;
+    assign PMOD_B7 = motor_en;
+    assign PMOD_B8 = motor_dir;
+
+    //------------------------------------------------------------------------
+    // Part 2a: Six-Sensor Hardware Sequencer + Common-Clock Telemetry FIFO
+    //------------------------------------------------------------------------
+    Sensor_Sequencer #(.DEFAULT_TICK_DIV(168)) u_seq (
+        .clk               (okClk),
+        .rst               (rst),
+        .wi08              (wi08),
+        .wi09              (wi09),
+        .wi0a              (wi0a),
+        .wi0b              (wi0b),
+        .wo30              (wo30),
+        .po_read           (poa2_read),
+        .po_data           (poa2_data),
+        .own_bus0          (seq_own0),
+        .own_bus1          (seq_own1),
+        .scl0_low          (seq_scl0_low),
+        .sda0_low          (seq_sda0_low),
+        .scl0_in           (I2C_SCL_0),
+        .sda0_in           (I2C_SDA_0),
+        .scl1_low          (seq_scl1_low),
+        .sda1_low          (seq_sda1_low),
+        .scl1_in           (I2C_SCL_1),
+        .sda1_in           (I2C_SDA_1),
+        .frame_done_pulse  (to61[1]),
+        .frame_count       (wo25[15:0]),
+        .frame_period      (wo2e[23:0]),
+        .motor_cmd_pulse   (motor_cmd_pulse),
+        .motor_cmd_seq     (motor_cmd_seq),
+        .motor_cmd_payload (motor_cmd_payload),
+        .timestamp_now     ()
+    );
 
     //------------------------------------------------------------------------
     // DDR3 controller (MIG 7-Series, AXI4 128-bit, ui_clk 100 MHz) - the
@@ -440,6 +501,8 @@ module SensorBoard_Top (
         .wi09_ep_dataout  (wi09),
         .wi0a_ep_dataout  (wi0a),
         .wi0b_ep_dataout  (wi0b),
+        .wi0c_ep_dataout  (wi0c),
+        .wi0d_ep_dataout  (wi0d),
         .ti40_ep_clk      (okClk),
         .ti40_ep_trigger  (ti40),
         .ti41_ep_clk      (okClk),
@@ -462,6 +525,7 @@ module SensorBoard_Top (
         .wo2e_ep_datain   (wo2e),
         .wo2f_ep_datain   (wo2f),
         .wo30_ep_datain   (wo30),
+        .wo31_ep_datain   (wo31),
         .wo3f_ep_datain   (wo3f),
         .to60_ep_clk      (okClk),
         .to60_ep_trigger  (to60),
