@@ -12,20 +12,15 @@ Usage:
     python part2_host.py latency          -> Part 2b: common-clock loop latency measurement
     python part2_host.py analyze          -> run offline Part 2a & 2b analysis + plots
 """
+import argparse
 import os
 import sys
 import time
 import math
 import threading
+from collections import deque
 
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    _p314 = r"C:\Program Files\Python314\python.exe"
-    if os.path.exists(_p314) and os.path.normcase(sys.executable) != os.path.normcase(_p314):
-        import subprocess
-        raise SystemExit(subprocess.call([_p314, *sys.argv]))
-    raise
+import numpy as np
 
 import matplotlib
 if "MPLBACKEND" not in os.environ and not sys.stdout.isatty():
@@ -33,13 +28,9 @@ if "MPLBACKEND" not in os.environ and not sys.stdout.isatty():
 import matplotlib.pyplot as plt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(ROOT, "python"))
 
 from part2_system import Part2System, SENSORS, TS_TICK_S, OK_CLK_HZ
 from part2_analysis import analyze_2a, analyze_2b, print_bus_spec_analysis
-from cmv300 import EP_BTPIPE, T_CLEAR
 
 W, H = 648, 488
 
@@ -145,6 +136,8 @@ def detect_bright_target(img, prev_xy=None, min_contrast=180.0, min_peak=400.0,
 # ==============================================================================
 def run_part2a_30s(duration_s=30.0, tick_div=168, exposure_lines=10):
     """Run all 6 I2C sensors at max rate while streaming 648x488 LVDS camera >= 350 fps for 30 s."""
+    from cmv300 import EP_BTPIPE, T_CLEAR
+
     scl_khz = OK_CLK_HZ / (4.0 * tick_div) / 1e3
     print(f"\nStarting Part 2a {duration_s:.0f} s simultaneous run (SCL = {scl_khz:.1f} kHz, 40 MHz LVDS camera)...")
     with Part2System() as sys2:
@@ -172,8 +165,8 @@ def run_part2a_30s(duration_s=30.0, tick_div=168, exposure_lines=10):
             if now - t0 >= duration_s:
                 break
             rc = sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
-            if rc < 0:
-                raise RuntimeError(f"BTPipeOut stream read failed ({rc})")
+            if rc != len(buf):
+                raise RuntimeError(f"BTPipeOut returned {rc} bytes, expected {len(buf)}")
             cam_frames += chunk
             # Drain telemetry FIFO every ~35 ms (holds 1024 records; only ~45 arrive per chunk!)
             all_recs.extend(sys2.drain_records(1024))
@@ -253,6 +246,8 @@ def run_part2a_live(duration_s=0.0, tick_div=168, exposure_ms=None, auto_contras
         showing the camera image on the left and all 6 sensor readings + rates on the right.
     duration_s == 0.0 runs continuously until the window is closed (or Ctrl+C).
     """
+    from cmv300 import EP_BTPIPE, T_CLEAR
+
     exp_desc = f"{exposure_ms:.2f} ms" if exposure_ms is not None else "0.08 ms (full ~438 fps)"
     print(f"\nLive camera + 6-sensor dashboard (exposure={exp_desc}; close window or Ctrl+C to stop)...")
 
@@ -284,28 +279,25 @@ def run_part2a_live(duration_s=0.0, tick_div=168, exposure_ms=None, auto_contras
             "err_cnt": {i: 0 for i in range(7)},
             "cam_frames": 0,
             "seq_dropped": 0,
-            "t0": time.perf_counter(),
             "exc": None,
         }
 
         def _usb_reader():
-            ts_hist = {i: [] for i in range(7)}
+            ts_hist = {i: deque(maxlen=1200) for i in range(7)}
             local_vals = {}
             local_err = {i: 0 for i in range(7)}
             n_frames = 0
             try:
                 while not stop_ev.is_set():
                     rc = sys2.cam.dev.ReadFromBlockPipeOut(EP_BTPIPE, 1024, buf)
-                    if rc < 0:
-                        raise RuntimeError(f"BTPipeOut read failed ({rc})")
+                    if rc != len(buf):
+                        raise RuntimeError(f"BTPipeOut returned {rc} bytes, expected {len(buf)}")
                     n_frames += chunk
                     raw_last = bytes(buf[(chunk - 1) * fb:chunk * fb])
                     recs = sys2.drain_records(1024)
                     for sid, seq, ln, flags, ts, w2, w3 in recs:
                         if sid < 7:
                             ts_hist[sid].append(ts * TS_TICK_S)
-                            if len(ts_hist[sid]) > 1200:
-                                ts_hist[sid] = ts_hist[sid][-1200:]
                             if flags != 0:
                                 local_err[sid] += 1
                             else:
@@ -361,9 +353,6 @@ def run_part2a_live(duration_s=0.0, tick_div=168, exposure_ms=None, auto_contras
                     errs = dict(shared["err_cnt"])
                     cam_n = shared["cam_frames"]
                     seq_drop = shared["seq_dropped"]
-                    exc = shared["exc"]
-                if exc is not None:
-                    raise exc
                 if raw_frame is not None:
                     raw8 = np.frombuffer(raw_frame, dtype=np.uint8)
                     img = sys2.cam.unpack_frame(raw8, H)
@@ -405,6 +394,10 @@ def run_part2a_live(duration_s=0.0, tick_div=168, exposure_ms=None, auto_contras
                         )
                     txt_box.set_text("\n".join(lines))
                 plt.pause(0.03)
+            with lock:
+                reader_error = shared["exc"]
+            if reader_error is not None:
+                raise reader_error
         except KeyboardInterrupt:
             pass
         finally:
@@ -485,9 +478,13 @@ def run_actuator_characterization(axis="x", pwm_hz=20000.0):
                         d_ang = acc1["tilt_xz_deg"] - acc0["tilt_xz_deg"]
                         if abs(acc1["tilt_yz_deg"] - acc0["tilt_yz_deg"]) > abs(d_ang):
                             d_ang = acc1["tilt_yz_deg"] - acc0["tilt_yz_deg"]
-                    rec_dir.append(dr); rec_duty.append(du); rec_dur.append(dm)
-                    rec_disp.append(disp); rec_rev.append(is_rev)
-                    rec_acc_deg.append(d_ang); rec_pos_idx.append(rep)
+                    rec_dir.append(dr)
+                    rec_duty.append(du)
+                    rec_dur.append(dm)
+                    rec_disp.append(disp)
+                    rec_rev.append(is_rev)
+                    rec_acc_deg.append(d_ang)
+                    rec_pos_idx.append(rep)
                     last_dir = dr
                     print(f"    rep {rep+1} {'CW ' if dr==0 else 'CCW'} ({'REV ' if is_rev else 'SAME'}) "
                           f"duty={du:3d} dur={dm:4.1f}ms -> disp={disp:+7.2f} px (dx={dx:+.2f}, dy={dy:+.2f}, acc_d={d_ang:+.2f} deg)")
@@ -536,7 +533,7 @@ def run_closed_loop_tracking(trial_name="stationary", axis="x", dir_sign=1,
           f"kp={kp}, deadband={deadband_px} px, duration={duration_s:.1f} s)")
     trav_s = float("nan")
     if trial_name != "stationary":
-        s_tr = input("  Planned/measured traversal time between marked endpoints in seconds (Enter to time live): ").strip()
+        s_tr = input("  Planned/measured traversal time between marked endpoints in seconds (Enter to leave blank): ").strip()
         if s_tr:
             trav_s = float(s_tr)
 
@@ -602,8 +599,12 @@ def run_closed_loop_tracking(trial_name="stationary", axis="x", dir_sign=1,
                 log_ts.append(last_ts)
                 log_seq.append(info["seq"])
                 log_valid.append(valid)
-                log_cx.append(cx); log_cy.append(cy)
-                log_err.append(err); log_dir.append(direction); log_duty.append(duty); log_peak.append(peak)
+                log_cx.append(cx)
+                log_cy.append(cy)
+                log_err.append(err)
+                log_dir.append(direction)
+                log_duty.append(duty)
+                log_peak.append(peak)
 
                 # Save up to 6 representative frames evenly spaced for post-verification
                 if len(saved_frames) < 6 and (n_eval == 1 or n_eval % max(1, int(duration_s * 15)) == 0):
@@ -742,7 +743,8 @@ def run_loop_latency(n_trials=8, axis="x", duty=180, dur_ms=40.0):
                 dt1 = (t_cmd_applied - t_frame_change) * 1e3
                 dt2 = (t_first_motion - t_cmd_applied) * 1e3
                 if dt1 >= 0 and dt2 >= 0:
-                    dt1_list.append(dt1); dt2_list.append(dt2)
+                    dt1_list.append(dt1)
+                    dt2_list.append(dt2)
                     print(f"    trial {k+1:2d}: frame->cmd = {dt1:6.2f} ms, cmd->motion = {dt2:6.2f} ms, total = {dt1+dt2:6.2f} ms")
                 else:
                     print(f"    trial {k+1:2d}: skipped (timestamp alignment order: dt1={dt1:.2f}, dt2={dt2:.2f})")
@@ -809,8 +811,7 @@ def menu():
                 axis = input("  Controlled axis ('x' or 'y') [default x]: ").strip().lower() or "x"
                 run_loop_latency(n_trials=nt, axis=axis)
             elif ch == "8":
-                analyze_2a()
-                analyze_2b()
+                analyze_saved_data()
             elif ch in ("q", "quit", "exit"):
                 break
             else:
@@ -821,29 +822,44 @@ def menu():
             print(f"\nERROR: {exc}")
 
 
+def analyze_saved_data():
+    analyze_2a()
+    analyze_2b()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Camera, sensor telemetry, and target tracking")
+    commands = parser.add_subparsers(dest="command")
+
+    actions = {
+        "menu": (menu, "Open the interactive menu"),
+        "run30s": (run_part2a_30s, "Record simultaneous camera and sensor data"),
+        "temp100": (run_part2a_temp100hz, "Record temperature readings at 100 Hz"),
+        "live2a": (run_part2a_live, "Open the live camera and sensor dashboard"),
+        "bus": (print_bus_spec_analysis, "Summarize the I2C bus measurements"),
+        "actuator": (run_actuator_characterization, "Measure settled motion after repeated bursts"),
+        "repeat": (run_single_repeat_command, "Apply one PWM burst and measure motion"),
+        "track": (run_closed_loop_tracking, "Track a bright target and save the trial"),
+        "latency": (run_loop_latency, "Measure frame-to-command and command-to-motion latency"),
+        "analyze": (analyze_saved_data, "Analyze the saved data and regenerate plots"),
+    }
+    parser.set_defaults(action=menu)
+    for name, (action, help_text) in actions.items():
+        command = commands.add_parser(name, help=help_text)
+        command.set_defaults(action=action)
+        if name == "run30s":
+            command.add_argument("duration_s", nargs="?", type=float, default=30.0)
+        elif name == "live2a":
+            command.add_argument("duration_s", nargs="?", type=float, default=0.0)
+            command.add_argument("exposure_ms", nargs="?", type=float)
+        elif name == "track":
+            command.add_argument("trial_name", nargs="?", default="stationary")
+
+    arguments = vars(parser.parse_args())
+    action = arguments.pop("action")
+    arguments.pop("command")
+    action(**arguments)
+
+
 if __name__ == "__main__":
-    cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "menu"
-    if cmd == "menu":
-        menu()
-    elif cmd == "run30s":
-        dur = float(sys.argv[2]) if len(sys.argv) > 2 else 30.0
-        run_part2a_30s(dur)
-    elif cmd == "temp100":
-        run_part2a_temp100hz(5.0)
-    elif cmd == "live2a":
-        dur = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
-        exp = float(sys.argv[3]) if len(sys.argv) > 3 else None
-        run_part2a_live(duration_s=dur, exposure_ms=exp)
-    elif cmd == "bus":
-        print_bus_spec_analysis(150.0)
-    elif cmd == "actuator":
-        run_actuator_characterization()
-    elif cmd == "repeat":
-        run_single_repeat_command()
-    elif cmd == "track":
-        tname = sys.argv[2] if len(sys.argv) > 2 else "stationary"
-        run_closed_loop_tracking(trial_name=tname)
-    elif cmd == "latency":
-        run_loop_latency()
-    elif cmd == "analyze":
-        analyze_2a(); analyze_2b()
+    main()

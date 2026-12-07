@@ -9,21 +9,13 @@ import os
 import sys
 import numpy as np
 
-try:
-    import matplotlib
-except ModuleNotFoundError:
-    _p314 = r"C:\Program Files\Python314\python.exe"
-    if os.path.exists(_p314) and os.path.normcase(sys.executable) != os.path.normcase(_p314):
-        import subprocess
-        raise SystemExit(subprocess.call([_p314, *sys.argv]))
-    raise
+import matplotlib
 
 if "MPLBACKEND" not in os.environ and not sys.stdout.isatty():
     matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
 from part2_system import SENSORS, TS_TICK_S
 
 # Measured Midterm 2 I2C bus parameters (Midterm_part2/midterm_report2.tex)
@@ -75,12 +67,14 @@ def analyze_2a(run_path=None, temp100_path=None, hist_sensor_id=5):
         cam_frames = int(d["cam_frames"])
         cam_fps = float(d["cam_fps"])
         dropped = int(d["seq_dropped"])
+        cam_dropped = int(d["cam_dropped"]) if "cam_dropped" in d.files else "unavailable"
         scl_khz = float(d["scl_khz"]) if "scl_khz" in d.files else 150.0
 
         print("\n" + "=" * 76)
         print(f"PART 2a 30-SECOND RUN ANALYSIS ({dt_run:.2f} s, SCL = {scl_khz:.1f} kHz)")
         print("=" * 76)
         print(f"  Camera delivered : {cam_frames} frames in {dt_run:.2f} s = {cam_fps:.2f} fps  (target >= 350 fps)")
+        print(f"  Camera drops     : {cam_dropped}")
         print(f"  Telemetry FIFO   : {len(sids)} total records, dropped = {dropped}, total ACK/err flags != 0: {int((flags != 0).sum())}")
         print(f"  {'ID':>2s}  {'Sensor':15s}  {'Count':>6s}  {'Meas Hz':>8s}  {'Target Hz':>9s}  {'Err %':>7s}  {'Mean dt (ms)':>12s}  {'Jitter (us)':>11s}  {'ACK err':>7s}")
         print("  " + "-" * 86)
@@ -171,7 +165,7 @@ def analyze_2a(run_path=None, temp100_path=None, hist_sensor_id=5):
         print(f"  Consecutive IDENTICAL readings: {n_rep} / {len(raw)-1} ({100.0*n_rep/max(1,len(raw)-1):.1f}%)")
         print(f"  Distinct value transitions:     {len(changes)}")
         if len(step_dts_ms) > 0:
-            print(f"  Mean interval between real ADC updates: {step_dts_ms.mean():.1f} ms (ADT7420 conversion period = 240 ms)")
+            print(f"  Mean interval between observed value changes: {step_dts_ms.mean():.1f} ms (ADT7420 conversion period = 240 ms)")
         print("  Explanation: The ADT7420 ADC only finishes one temperature conversion every ~240 ms (~4.17 Hz).")
         print("  Polling at 100 Hz (every 10 ms) simply re-reads the SAME latched temperature register ~24 times")
         print("  in a row (staircase plateaus) — zero new physical information is gained, only wasted bus traffic.")
@@ -179,7 +173,7 @@ def analyze_2a(run_path=None, temp100_path=None, hist_sensor_id=5):
         fig, ax = plt.subplots(figsize=(8, 3.8))
         ax.step(t_s, temp_c, where="post", lw=1.6, label="Polled at 100 Hz (10 ms interval)")
         if len(changes) > 0:
-            ax.plot(t_s[changes], temp_c[changes], "ro", ms=4, label=f"Actual ADC updates ({len(changes)} steps, ~240 ms apart)")
+            ax.plot(t_s[changes], temp_c[changes], "ro", ms=4, label=f"Observed value changes ({len(changes)} steps)")
         ax.set_xlabel("Time (s, common FPGA clock)")
         ax.set_ylabel("ADT7420 Temperature (°C)")
         ax.set_title("ADT7420 Polled at 100 Hz: Repeated-Value Staircase Plateaus (~24x oversampling)")
@@ -204,10 +198,9 @@ def analyze_2b():
     print("=" * 76)
 
     act_repeat_std_px = np.nan
-    backlash_px = np.nan
+    reversal_deficits = []
     min_cmd_desc = "not yet measured"
     deg_per_px = np.nan
-    deg_per_px_unc = np.nan
 
     # 1. Actuator characterization
     if os.path.exists(act_path):
@@ -237,15 +230,21 @@ def analyze_2b():
             rev_v = np.abs(disps[m & is_rev])
             s_mu = float(same_v.mean()) if len(same_v) else np.nan
             r_mu = float(rev_v.mean()) if len(rev_v) else np.nan
+            if len(same_v) and len(rev_v):
+                reversal_deficits.append(s_mu - r_mu)
             print(f"  {'CW' if dr==0 else 'CCW':>4s}  {du:4d}  {dm:7.1f}  {len(vals):2d}  {mu:9.2f}  {sd:8.2f}  {s_mu:11.2f}  {r_mu:12.2f}")
             if mu > detect_thresh and (mu - 2 * sd) > 0.5:
                 reliable_cmds.append((du * dm, dr, du, dm, mu, sd))
                 repeat_stds.append(sd)
             lbl = f"d{du}/{dm:.0f}ms"
             if dr == 0:
-                means_cw.append(mu); stds_cw.append(sd); labels_cw.append(lbl)
+                means_cw.append(mu)
+                stds_cw.append(sd)
+                labels_cw.append(lbl)
             else:
-                means_ccw.append(mu); stds_ccw.append(sd); labels_ccw.append(lbl)
+                means_ccw.append(mu)
+                stds_ccw.append(sd)
+                labels_ccw.append(lbl)
 
         if reliable_cmds:
             reliable_cmds.sort()
@@ -253,13 +252,6 @@ def analyze_2b():
             min_cmd_desc = f"duty={du0}/255 ({du0/255*100:.0f}%), dur={dm0:.1f} ms -> {mu0:.2f} +/- {sd0:.2f} px"
             act_repeat_std_px = float(np.median(repeat_stds))
         print(f"  Smallest reliably detectable command: {min_cmd_desc}")
-
-        # Matched same-direction vs reversal difference (backlash / deadband)
-        same_all = np.abs(disps[~is_rev])
-        rev_all = np.abs(disps[is_rev])
-        if len(same_all) and len(rev_all):
-            backlash_px = float(max(0.0, same_all.mean() - rev_all.mean()))
-            print(f"  Same-direction mean |disp| = {same_all.mean():.2f} px vs Reversal mean |disp| = {rev_all.mean():.2f} px => reversal deficit (backlash) = {backlash_px:.2f} px")
 
         # Accelerometer deg/px calibration if gravity rotated noticeably
         valid_acc = np.isfinite(accel_deg) & (np.abs(disps) > 3.0) & (np.abs(accel_deg) > 0.2)
@@ -312,10 +304,10 @@ def analyze_2b():
         rms = float(np.sqrt(np.mean(v_err ** 2))) if len(v_err) else np.nan
         p95 = float(np.percentile(np.abs(v_err), 95)) if len(v_err) else np.nan
         loss = float(1.0 - valid.mean()) * 100.0
-        jitter = float(np.std(v_err)) if len(v_err) else np.nan
-        trial_stats[name] = {"rms": rms, "p95": p95, "loss": loss, "jitter": jitter, "dur": dur, "trav": trav, "t_s": t_s - t_s[0], "err": err, "valid": valid}
+        trial_stats[name] = {"rms": rms, "p95": p95, "loss": loss, "t_s": t_s - t_s[0], "err": err, "valid": valid}
         deg_str = f" ({rms*deg_per_px:.2f} deg)" if np.isfinite(deg_per_px) else ""
-        print(f"  {name:12s}: dur={dur:5.2f}s trav={trav:5.2f}s | RMS={rms:6.2f} px{deg_str} | P95={p95:6.2f} px | "
+        traversal = f"{trav:.2f}s" if np.isfinite(trav) else "unrecorded"
+        print(f"  {name:12s}: duration={dur:.2f}s, traversal={traversal} | RMS={rms:6.2f} px{deg_str} | P95={p95:6.2f} px | "
               f"loss={loss:4.1f}% | cam={cam_fps:5.1f} fps, ctrl={ctrl_hz:5.1f} Hz")
 
     if trial_stats:
@@ -369,21 +361,16 @@ def analyze_2b():
     else:
         print("\n  (No part2b_latency.npz yet — run Option [7] in part2_host.py)")
 
-    # 4. Pixel Error Budget Summary
-    print("\n--- 4. Measured Pixel Error Budget ---")
-    stat_jitter = trial_stats["stationary"]["jitter"] if "stationary" in trial_stats else np.nan
-    print(f"  (a) Stationary centroid jitter : {stat_jitter:.2f} px")
-    print(f"  (b) Actuator repeat spread     : {act_repeat_std_px:.2f} px  (min reliable cmd: {min_cmd_desc})")
-    print(f"  (c) Reversal backlash deficit  : {backlash_px:.2f} px")
+    print("\n--- 4. Measurements for the Pixel Error Budget ---")
+    if np.isfinite(act_repeat_std_px):
+        print(f"  Actuator repeat spread: {act_repeat_std_px:.2f} px (minimum reliable command: {min_cmd_desc})")
+    else:
+        print("  Actuator repeat spread needs a reliably detectable burst.")
+    if reversal_deficits and np.isfinite(act_repeat_std_px):
+        print(f"  Median matched same-direction minus reversal shift: {np.median(reversal_deficits):.2f} px")
+    print("  Measure centroid jitter with the camera and target fixed.")
     if np.isfinite(lat_total_ms):
-        for name in ("moving_slow", "moving_fast"):
-            if name in trial_stats and np.isfinite(trial_stats[name]["trav"]) and trial_stats[name]["trav"] > 0:
-                # Fixed-camera target image speed estimate: full-frame span (~400 px mark-to-mark) / traversal time
-                v_px_s = 400.0 / trial_stats[name]["trav"]
-                lag_px = v_px_s * (lat_total_ms * 1e-3)
-                budget_rss = np.sqrt(np.nan_to_num(stat_jitter) ** 2 + np.nan_to_num(act_repeat_std_px) ** 2 + lag_px ** 2)
-                print(f"  (d) {name:11s} lag est    : v~{v_px_s:.0f} px/s * {lat_total_ms:.1f} ms = {lag_px:.1f} px  "
-                      f"(RSS budget ~ {budget_rss:.1f} px vs measured RMS = {trial_stats[name]['rms']:.1f} px)")
+        print(f"  Lag estimate: multiply each measured fixed-camera target speed (px/s) by {lat_total_ms / 1000:.4f} s.")
 
 
 if __name__ == "__main__":

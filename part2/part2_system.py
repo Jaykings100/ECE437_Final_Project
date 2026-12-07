@@ -12,33 +12,11 @@ import struct
 import sys
 import time
 
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    _p314 = r"C:\Program Files\Python314\python.exe"
-    if os.path.exists(_p314) and os.path.normcase(sys.executable) != os.path.normcase(_p314):
-        import subprocess
-        raise SystemExit(subprocess.call([_p314, *sys.argv]))
-    raise
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "python"))
-
-from sensor_board import (
-    DEFAULT_BITFILE,
-    LVDS_BITFILE,
-    EP_CTRL,
-    EP_PARAM1,
-    EP_PARAM2,
-    EP_PARAM3,
-    EP_RESULT0,
-    EP_RESULT1,
-    EP_RESULT2,
-    EP_STATUS,
-    EP_TRIG_IN,
-)
-from cmv300 import CMV300, EP_BTPIPE, T_CLEAR
 
 # Part 2 FrontPanel endpoints (must match hdl/SensorBoard_Top.v and vivado/build.tcl)
 EP_SEQ_CTRL   = 0x08
@@ -82,8 +60,11 @@ def _s24(v):
 class Part2System:
     """Unified Part 2 hardware controller (camera + 6-sensor sequencer + Pmod DHB1 PWM motor)."""
 
-    def __init__(self, bitfile=LVDS_BITFILE):
-        self.cam = CMV300(bitfile=bitfile)
+    def __init__(self, bitfile=None):
+        from cmv300 import CMV300
+        from sensor_board import LVDS_BITFILE
+
+        self.cam = CMV300(bitfile=LVDS_BITFILE if bitfile is None else bitfile)
         self.hts_cal = None
         self.seq_running = False
         self.motor_stop()
@@ -117,6 +98,16 @@ class Part2System:
     # Single-transaction I2C master (u_i2c, active when sequencer owns=0)
     # ------------------------------------------------------------------
     def i2c_xfer(self, bus, addr7, reg, write=False, data=0, nbytes=1, timeout=0.2, retries=2):
+        from sensor_board import (
+            EP_PARAM1,
+            EP_PARAM2,
+            EP_PARAM3,
+            EP_RESULT0,
+            EP_RESULT1,
+            EP_RESULT2,
+            EP_STATUS,
+        )
+
         sad_w = (addr7 & 0x7F) << 1
         p1 = sad_w | ((bus & 1) << 8)
         p2 = (reg & 0xFF) | ((data & 0xFF) << 8) | ((1 if write else 0) << 16)
