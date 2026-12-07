@@ -359,6 +359,7 @@ module CMV300_Subsystem #(
     wire [31:0] pipe_din;
     CMV300_ReadDma #(.AW(AW)) u_rdma (
         .clk(ui_clk), .rst(ui_rst), .start(rd_start), .base(rd_base), .blocks(rd_blocks),
+        .tag_frame(strm_s[1] && read_pixels_ui == 24'd316224 && rd_blocks == 16'd464), .frame_seq(read_seq_ui),
         .busy(rd_busy_ui), .done(rd_done),
         .fifo_wr(pipe_wr), .fifo_din(pipe_din), .fifo_prog_full(pipe_prog_full),
         .m_axi_arid(m_axi_arid), .m_axi_araddr(m_axi_araddr), .m_axi_arlen(m_axi_arlen), .m_axi_arsize(m_axi_arsize),

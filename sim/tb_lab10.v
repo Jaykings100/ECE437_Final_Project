@@ -252,10 +252,13 @@ module tb_lab10 #(parameter integer LVDS = 0);
 
     // streaming mode: no read_req/ack - just read one fixed-size frame's blocks and check the pixels (LVDS layout)
     task stream_frame(input integer exp_rows);
-        integer blocks, pixels, i, bad, row, col, exp_px, npad, b, k, ln;
+        integer blocks, pixels, i, bad, row, col, exp_px, npad, b, k, ln, end_byte, seq;
         begin
             pixels = exp_rows * 648;
             blocks = (pixels * 3 / 2 + 1023) / 1024;
+            i = 0;
+            while (!bt_ready && i < 2000000) begin @(posedge clk); i = i + 1; end
+            seq = wo2b[31:24];
             bt_read_frame(blocks);
             bad = 0;
             for (i = 0; i < pixels; i = i + 1) begin
@@ -265,7 +268,13 @@ module tb_lab10 #(parameter integer LVDS = 0);
                 if (packed_px(i) !== exp_px[11:0]) begin if (bad < 5) $display("TB: FAIL stream pixel (%0d,%0d) = %0d, expected %0d", row, col, packed_px(i), exp_px); bad = bad + 1; end
             end
             npad = 0;
-            for (i = pixels * 3 / 2; i < blocks * 1024; i = i + 1) if (frame_bytes[i] !== 8'd0) npad = npad + 1;
+            end_byte = blocks * 1024;
+            if (exp_rows == 488) begin
+                check("stream sequence tag", {frame_bytes[end_byte-1], frame_bytes[end_byte-2],
+                                              frame_bytes[end_byte-3], frame_bytes[end_byte-4]}, {24'h434d56, seq[7:0]});
+                end_byte = end_byte - 4;
+            end
+            for (i = pixels * 3 / 2; i < end_byte; i = i + 1) if (frame_bytes[i] !== 8'd0) npad = npad + 1;
             if (bad == 0 && npad == 0) $display("TB: PASS stream frame of %0d rows: %0d pixels + padding correct", exp_rows, pixels);
             else begin $display("TB: FAIL stream frame: %0d bad pixels, %0d bad padding words", bad, npad); failures = failures + 1; end
         end
@@ -517,6 +526,13 @@ module tb_lab10 #(parameter integer LVDS = 0);
             check("stream: pipe flushed after leaving the mode", bt_ready, 0);
             wi04 = 32'h1 | 32'h4;
             repeat (20000) @(posedge clk);
+            repeat (300000) @(posedge clk);                     // finish the short free-run burst
+            ui_rst = 1'b1; repeat (20) @(posedge ui_clk); ui_rst = 1'b0;
+            spi_write(1, 232); spi_write(2, 1); spi_write(55, 2);
+            wi04 = 32'h37;
+            stream_frame(488);
+            stream_frame(488);
+
         end
 
         $display("TB: finished (%0s build), %0d failure(s)  ->  RESULT: %0s", LVDS ? "LVDS" : "parallel", failures, failures == 0 ? "ALL PASS" : "FAIL");

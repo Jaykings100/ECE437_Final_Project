@@ -1,0 +1,22 @@
+ECE 437 Part 1 demo
+
+Before exam day
+- The Part 1 assignment shows Dec 8 at 5 p.m. Central. The project brief lists Dec 8-9. Use the earlier deadline for the upload.
+- Upload the camera Verilog and Python (including shared dependencies) as separate files, plus the plots and their measurement data. Have the Canvas submission ready.
+- Connect the XEM7310 over USB 3 and run python part1/part1_host.py from the project root.
+- Use acq_stats.npz and acq_seq.npy from the verified 30.01 s run (437.7 fps, 0 drops and 0 sequence gaps). Menu 3 repeats the test live.
+- Prepare a stationary, high-contrast scene for the cross-port check and a uniformly illuminated white target for the sweep.
+- For Part 1b, measure lux on the target and record the meter/app and lens f-number. Run menu 5 with the default sensor minimum, auto-range and parallel port. Cap the lens when prompted. Run menu 6 with the measured inputs.
+- The old sweep stops at 64.65 DN and its first A/B pair disagrees. The old linearity, SNR and PTC outputs come from a different dataset. Replace them with the results of the new sweep before upload.
+
+Dec 15, 1:30-4:30 p.m. Central
+0. Show the Canvas submission.
+1. Menu 3. Show at least 30 s at 350 fps or more, 648 x 488, 40 MHz LVDS. Show the drop count, sequence gaps and FIFO overflow status.
+2. Menu 1. Say 12-bit packed uses 166.0 MB/s at 350 fps and 227.7 MB/s at 480 fps. The measured pipe is 297 MB/s. Unpacked 16-bit needs 303.6 MB/s at 480 fps.
+3. Show eye_scan.png and the reported center and margins. Say temperature, board variation and flex length can consume margin. An open run reaching tap 31 gives a lower bound on eye width and right margin.
+4. Menu 4 or show referee.png. Keep the scene fixed when switching ports and report Pearson r.
+5. Show linearity.png. Give R-squared and worst % full-scale deviation with exposure. Spatial spread includes fixed-pattern variation.
+6. Show snr.png. Give crossover DN and peak SNR in dB at its exposure. Shot-limited slope is 1/2 because shot noise scales as sqrt(signal).
+7. Show ptc.png. Give reciprocal-slope gain, intercept read noise, capped-frame read noise and full well. Say whether the read-noise estimates agree.
+8. Explain that A-B cancels the shared fixed pattern. Independent frame noises add in variance, so divide std(A-B) by sqrt(2).
+9. Give full well/read noise as a ratio and dB. For QE, walk through target lux, reflectance, f-number, transmission, source efficacy, effective wavelength, 7.4 um pitch and PTC gain. Name each uncertainty. Compare with CMV300 v2.11 section 10 (60 dB and QE x fill factor 55% at 550 nm). If DR is low, compare full well to 20,000 e- and read noise to 20 e- to identify the limiting term.

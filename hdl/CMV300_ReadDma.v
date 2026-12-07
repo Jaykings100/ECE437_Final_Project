@@ -19,6 +19,8 @@ module CMV300_ReadDma #(
     input  wire          start,           // pulse
     input  wire [AW-1:0] base,
     input  wire [15:0]   blocks,          // 1024-byte blocks
+    input  wire          tag_frame,
+    input  wire [7:0]    frame_seq,
     output wire          busy,
     output reg           done,            // pulse
     // output FIFO (32-bit write port)
@@ -41,6 +43,8 @@ module CMV300_ReadDma #(
     output wire          m_axi_rready
 );
     reg         run = 1'b0;
+    reg         tagged = 1'b0;
+    reg [7:0]   seq = 8'd0;
     reg [17:0]  bursts_left = 18'd0;
     reg [21:0]  beats_left  = 22'd0;
     reg [1:0]   ar_out = 2'd0;            // bursts issued, not yet fully received
@@ -67,6 +71,7 @@ module CMV300_ReadDma #(
         end else if (!run) begin
             if (start && blocks != 16'd0) begin
                 run <= 1'b1; m_axi_araddr <= base;
+                tagged <= tag_frame; seq <= frame_seq;
                 bursts_left <= {blocks, 2'b00}; beats_left <= {blocks, 6'd0};
                 ar_out <= 2'd0; uc <= 3'd0;
             end
@@ -88,7 +93,9 @@ module CMV300_ReadDma #(
             if (r_hs) begin rbeat <= m_axi_rdata; uc <= 3'd4; beats_left <= beats_left - 22'd1; end
             else if (uc != 3'd0) begin
                 fifo_wr  <= 1'b1;
-                fifo_din <= rbeat[(3'd4 - uc)*32 +: 32];
+                // Full-frame streams carry a sequence tag in the last padding word.
+                fifo_din <= tagged && beats_left == 0 && uc == 1
+                          ? {24'h434d56, seq} : rbeat[(3'd4 - uc)*32 +: 32];
                 uc <= uc - 3'd1;
             end
             if (beats_left == 22'd0 && uc == 3'd0 && ar_out == 2'd0 && !m_axi_arvalid) begin

@@ -77,6 +77,11 @@ number of 1024-byte BTPipe blocks.
 | Pixel rate that supports | 4 px ÷ 2 clk × 100 MHz = **200 Mpixel/s** |
 | What the parallel port delivers | **25 Mpixel/s** |
 
+For a 648 ? 488 stream, the read DMA replaces the last four padding bytes
+with the 8-bit hardware sequence followed by the bytes `56 4D 43` (hex).
+The host can measure sequence gaps across 8-bit wraparound and compare them
+with the ring drop counter. Pixel data and USB block counts are unchanged.
+
 The host unpacks with `cmv300.unpack_frame()`; `python/cmv300.py` is the reference for the
 byte order.
 
