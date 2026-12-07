@@ -303,7 +303,7 @@ def menu(clk40=True):
     def capture_sweep():
         low = input("Min exposure in us [sensor minimum]: ").strip()
         high = input("Max exposure in us [auto]: ").strip().lower()
-        port = input("Port [par]: ").strip() or "par"
+        port = input("Port [par or lvds]: ").strip() or "par"
         sweep(float(low) if low else None, float(high) if high and high != "auto" else None, port)
 
     def analyze():
