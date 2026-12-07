@@ -1,0 +1,28 @@
+Part 1b sensor analysis
+Raw data from part1/sweep.npz
+Inputs were 386 lux at the white target, f/2.0 and LM-3000 (iPone).
+QE equals electrons collected divided by incident photons per pixel.
+Electrons are dark-subtracted DN multiplied by the photon-transfer gain.
+The script estimates incident photons from target illuminance, the lens and the light spectrum.
+
+Reproduce from the project root
+python part1/part1_analysis.py part1/sweep.npz 386 2.0 "LM-3000 (iPone)"
+
+ROI 100x100 at centre, full-scale 4095 DN, dark offset 101.61 DN
+LINEARITY  slope 0.1040 DN/us, R^2 0.999911, max deviation +0.14% FS at 56.9 us
+           temporal noise follows sqrt(signal); spatial spread grows ~linearly (PRNU fixed pattern)
+SNR        peak 59.7 = 35.5 dB at 13308.8 us; read/shot crossover 30.7 DN
+GAIN       K = 2.4176 e-/DN (+-17.4%), fit points 4
+READ NOISE PTC intercept nan DN = nan e- | dark frames 3.566 DN = 8.62 e-
+FULL WELL  3811 DN = 9214 e- (plateau); variance peak at 13308.8 us
+DYN RANGE  1069:1 = 60.6 dB (dark-frame read noise), +0.6 dB vs datasheet
+QE         0.027 +- 0.008 (rel 29%) at 13308.8 us, 3332 e- (LUX=386.0 lx, f/2.0)
+READ NOISE PTC intercept is negative; use dark estimate
+DATASHEET  60 dB, 20,000 e- full well, 20 e- analog temporal noise, QE x fill factor 55% at 550 nm
+QE INPUT   Target lux (LM-3000 (iPone)): 386 +/- 10%
+QE INPUT   f-number: 2 +/- 5%
+QE INPUT   paper reflectance: 0.85 +/- 7%
+QE INPUT   lens transmission: 0.9 +/- 5%
+QE INPUT   source efficacy (lm/W): 300 +/- 15%
+QE INPUT   wavelength (m): 5.5e-07 +/- 8%
+QE CHAIN   pitch 7.4e-06 m, luminance 104 cd/m^2, image lux 18.5, irradiance 0.0615 W/m^2, photon energy 3.61e-19 J, 1.24e+05 photons/pixel
