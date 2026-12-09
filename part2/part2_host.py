@@ -75,60 +75,52 @@ def phase_shift_px(img_ref, img_cur):
     return dx, dy, peak_ratio
 
 
-def detect_bright_target(img, prev_xy=None, min_contrast=180.0, min_peak=400.0,
-                         min_area=4, max_area=4000, max_jump_px=None):
-    """Detect a bright target (LED / flashlight / bright marker) while rejecting background motion.
+TARGET_MIN_PEAK_DN = 3000
+TARGET_MIN_CONTRAST_DN = 500
 
-    How background motion is rejected as the camera turns:
-      1. Uses a robust per-frame background floor (median + 95th percentile of the frame)
-         and requires the peak to exceed BOTH an absolute brightness floor (min_peak) AND
-         an adaptive contrast margin (bg_p95 + min_contrast), so ordinary lab furniture/walls
-         moving across the field of view never trigger a false detection.
-      2. Computes the intensity-weighted centroid strictly inside a local 31x31 window around
-         the brightest pixel above threshold (peak - 0.35*(peak - bg_med)), so distant bright
-         reflections cannot pull the centroid off the target.
-      3. Enforces area bounds (rejecting hot single pixels < min_area and washed-out glare > max_area)
-         and optional temporal continuity gating around prev_xy.
-    Returns: (valid:bool, cx:float, cy:float, peak:float, area:int, snr:float)
-    """
+
+def detect_bright_target(img, prev_xy=None, min_contrast=TARGET_MIN_CONTRAST_DN,
+                         min_peak=TARGET_MIN_PEAK_DN, min_area=4, max_area=300,
+                         max_jump_px=None):
+    """Find a compact bright spot using raw 12-bit pixels and local contrast."""
     f = img.astype(np.float32)
-    bg_med = float(np.median(f[::4, ::4]))
-    bg_p95 = float(np.percentile(f[::4, ::4], 95))
-    bg_mad = float(np.median(np.abs(f[::4, ::4] - bg_med))) + 1.0
+    radius = 15
+    padded = np.pad(f, radius, mode="edge")
+    height, width = f.shape
+    # A flashlight spot needs darker surroundings in all four directions.
+    surround = np.maximum(
+        np.maximum(padded[:height, radius:radius + width], padded[2 * radius:, radius:radius + width]),
+        np.maximum(padded[radius:radius + height, :width], padded[radius:radius + height, 2 * radius:]),
+    )
+    candidates = (f >= min_peak) & (f - surround >= min_contrast)
+    peak = float(f.max())
+    if not candidates.any():
+        return False, np.nan, np.nan, peak, 0, 0.0
 
-    # Find peak pixel (if continuity gate is active, prefer brightest within search radius first)
-    iy, ix = np.unravel_index(np.argmax(f), f.shape)
-    peak = float(f[iy, ix])
-    contrast = peak - bg_p95
-    snr = (peak - bg_med) / (1.4826 * bg_mad)
+    # Search bright candidates in order. Reject the whole patch after a failed
+    # size check so a bright reflection cannot hide a dimmer flashlight spot.
+    while candidates.any():
+        iy, ix = np.unravel_index(np.argmax(np.where(candidates, f, 0)), f.shape)
+        peak = float(f[iy, ix])
+        y0, y1 = max(0, iy - radius), min(height, iy + radius + 1)
+        x0, x1 = max(0, ix - radius), min(width, ix + radius + 1)
+        patch = f[y0:y1, x0:x1]
+        background = float(np.median(patch))
+        threshold = max(peak - min_contrast, (background + peak) / 2)
+        weights = np.maximum(patch - threshold, 0)
+        area = int(np.count_nonzero(weights))
+        if min_area <= area <= max_area and peak - background >= min_contrast:
+            total = float(weights.sum())
+            cx = x0 + float(weights.sum(axis=0) @ np.arange(x1 - x0) / total)
+            cy = y0 + float(weights.sum(axis=1) @ np.arange(y1 - y0) / total)
+            if prev_xy is None or max_jump_px is None or math.hypot(
+                cx - prev_xy[0], cy - prev_xy[1]
+            ) <= max_jump_px:
+                noise = 1.4826 * (float(np.median(np.abs(patch - background))) + 1.0)
+                return True, cx, cy, peak, area, (peak - background) / noise
+        candidates[y0:y1, x0:x1] = False
 
-    if peak < min_peak or contrast < min_contrast:
-        return False, np.nan, np.nan, peak, 0, snr
-
-    # Local 31x31 window around peak for clean intensity-weighted centroid
-    r = 15
-    y0, y1 = max(0, iy - r), min(f.shape[0], iy + r + 1)
-    x0, x1 = max(0, ix - r), min(f.shape[1], ix + r + 1)
-    patch = f[y0:y1, x0:x1]
-    thr = bg_med + 0.50 * (peak - bg_med)
-    mask = patch >= thr
-    area = int(mask.sum())
-    if area < min_area or area > max_area:
-        return False, np.nan, np.nan, peak, area, snr
-
-    w = np.where(mask, patch - thr, 0.0)
-    wsum = float(w.sum())
-    if wsum <= 0.0:
-        return False, np.nan, np.nan, peak, area, snr
-
-    ys, xs = np.mgrid[y0:y1, x0:x1]
-    cx = float((xs * w).sum() / wsum)
-    cy = float((ys * w).sum() / wsum)
-
-    if prev_xy is not None and max_jump_px is not None:
-        if math.hypot(cx - prev_xy[0], cy - prev_xy[1]) > max_jump_px:
-            return False, cx, cy, peak, area, snr
-    return True, cx, cy, peak, area, snr
+    return False, np.nan, np.nan, peak, 0, 0.0
 
 
 # ==============================================================================
@@ -531,6 +523,7 @@ def run_closed_loop_tracking(trial_name="stationary", axis="x", dir_sign=1,
     """Closed-loop bright-target tracker with live display and full common-clock logging."""
     print(f"\nClosed-loop tracking trial '{trial_name}' (axis={axis}, dir_sign={dir_sign:+d}, "
           f"kp={kp}, deadband={deadband_px} px, duration={duration_s:.1f} s)")
+    print(f"  Target threshold: {TARGET_MIN_PEAK_DN} DN peak, {TARGET_MIN_CONTRAST_DN} DN local contrast")
     trav_s = float("nan")
     if trial_name != "stationary":
         s_tr = input("  Planned/measured traversal time between marked endpoints in seconds (Enter to leave blank): ").strip()
@@ -658,111 +651,128 @@ def run_closed_loop_tracking(trial_name="stationary", axis="x", dir_sign=1,
 
 
 def run_loop_latency(n_trials=8, axis="x", duty=180, dur_ms=40.0):
-    """Measure loop latency in two hardware-timestamped intervals across N repeated target steps:
-      dt1 = first frame showing target change (ID 6 ts) -> first applied motor command (ID 7 ts)
-      dt2 = applied motor command (ID 7 ts) -> first frame showing detectable fixed-reference motion (> 3*sigma).
-    """
-    print(f"\nPart 2b Loop Latency Measurement ({n_trials} trials):")
-    print("  Keep a textured fixed background in view AND a bright target (or step command trigger).")
-    print("  In each trial, turn ON / step the bright target when prompted (or press Enter for software-stepped target).")
-    mode = input("  Trigger mode: [s] automated software-injected target step or [m] manual LED toggle [default s]: ").strip().lower() or "s"
+    """Time the drive marker and the first accelerometer response on the camera arm."""
+    print(f"\nMotor response timing ({n_trials} trials, duty={duty}/255, burst={dur_ms:g} ms)")
+    print("  The accelerometer must move with the camera arm. It can also detect vibration.")
+    print(f"  Image axis {axis} is used for tracking. Motion detection uses all three accelerometer axes.")
+    mode = input("  Trigger: [s] software burst or [m] flashlight step [default s]: ").strip().lower() or "s"
+    if mode not in ("s", "m"):
+        raise ValueError("Choose s or m for the trigger mode.")
 
-    dt1_list, dt2_list = [], []
+    def acceleration(record):
+        values = sys2.decode_payload(5, record[5], record[6])
+        return [values["ax_g"], values["ay_g"], values["az_g"]]
+
+    results = []
+    traces = []
     with Part2System() as sys2:
         sys2.init_all_sensors(verbose=False)
         sys2.cam.acq_start(rows=H, skip=0, exposure_ms=3.0, free_run=True, clk40=True)
         sys2.motor_config(pwm_freq_hz=20000.0, watchdog_ms=150)
 
-        # Measure stationary background shift noise floor (3*sigma motion threshold)
-        base_f = _grab_settled_frame(sys2, n_avg=1, settle_s=0.1)
-        noise_shifts = []
-        for _ in range(10):
-            f_i, _ = sys2.cam.grab_frame(timeout=1.0)
-            dx, dy, _ = phase_shift_px(base_f, f_i)
-            noise_shifts.append(abs(dx if axis == "x" else dy))
-        thresh_px = max(1.0, 3.0 * float(np.std(noise_shifts)) + float(np.mean(noise_shifts)))
-        print(f"  Stationary fixed-reference shift noise: mean={np.mean(noise_shifts):.3f} px, std={np.std(noise_shifts):.3f} px => motion threshold = {thresh_px:.2f} px")
-
-        for k in range(n_trials):
-            dr = k % 2  # alternate CW / CCW to keep arm centered!
+        for trial in range(1, n_trials + 1):
+            direction = (trial - 1) % 2
+            print(f"\n  Trial {trial}/{n_trials} | {'CCW' if direction else 'CW'}")
             if mode == "m":
-                input(f"  Trial {k+1}/{n_trials}: turn target OFF, press Enter, then immediately step/turn ON target...")
+                input("    Turn the flashlight OFF and press Enter...")
             sys2.seq_start(own0=False, own1=True, frame_markers=True, motor_markers=True, tick_div=168)
-            time.sleep(0.05)
-            sys2.drain_records(1024)
+            try:
+                baseline = []
+                deadline = time.perf_counter() + 0.25
+                while time.perf_counter() < deadline:
+                    baseline.extend(acceleration(r) for r in sys2.drain_records(512) if r[0] == 5 and not r[3])
+                    time.sleep(0.005)
+                if len(baseline) < 10:
+                    print(f"    Incomplete: received only {len(baseline)} valid accelerometer baseline samples.")
+                    continue
+                center = np.median(baseline, axis=0)
+                noise = np.linalg.norm(np.asarray(baseline) - center, axis=1)
+                threshold = max(0.008, float(noise.max()) + 0.003)
+                print(f"    Rest baseline: {len(baseline)} samples, peak deviation {1000 * noise.max():.1f} mg")
+                print(f"    Motion threshold: {1000 * threshold:.1f} mg for two consecutive readings")
 
-            ref_img, _ = sys2.cam.grab_frame(timeout=1.0)
-            # Capture frames until target change is detected (or immediately in software-step mode)
-            t_frame_change = None
-            t_cmd_applied = None
-            t_first_motion = None
-            recs_all = []
-
-            if mode == "m":
-                t_wait0 = time.perf_counter()
-                while time.perf_counter() - t_wait0 < 5.0:
-                    px, _ = sys2.cam.grab_frame(timeout=1.0)
-                    recs_now = sys2.drain_records(512)
-                    recs_all.extend(recs_now)
-                    valid, cx, cy, *_ = detect_bright_target(px)
-                    if valid:
-                        f_ts = [r[4] * TS_TICK_S for r in recs_now if r[0] == 6]
-                        t_frame_change = f_ts[-1] if f_ts else None
-                        sys2.motor_burst(dr, duty, dur_ms, wait=False)
-                        break
-            else:
-                # Software-injected step on the exact captured frame boundary
-                px, _ = sys2.cam.grab_frame(timeout=1.0)
-                recs_now = sys2.drain_records(512)
-                recs_all.extend(recs_now)
-                f_ts = [r[4] * TS_TICK_S for r in recs_now if r[0] == 6]
-                t_frame_change = f_ts[-1] if f_ts else None
-                sys2.motor_burst(dr, duty, dur_ms, wait=False)
-
-            # Now monitor consecutive frames for the first detectable background shift > thresh_px
-            t_mon0 = time.perf_counter()
-            while time.perf_counter() - t_mon0 < 0.5:
-                px, _ = sys2.cam.grab_frame(timeout=1.0)
-                recs_now = sys2.drain_records(512)
-                recs_all.extend(recs_now)
-                if t_cmd_applied is None:
-                    m_ts = [r[4] * TS_TICK_S for r in recs_all if r[0] == 7]
-                    if m_ts:
-                        t_cmd_applied = m_ts[0]
-                dx, dy, _ = phase_shift_px(ref_img, px)
-                shift = abs(dx if axis == "x" else dy)
-                if shift >= thresh_px and t_first_motion is None:
-                    f_ts = [r[4] * TS_TICK_S for r in recs_now if r[0] == 6]
-                    if f_ts:
-                        t_first_motion = f_ts[-1]
+                frame_tick = None
+                if mode == "m":
+                    print("    Turn the flashlight ON now.")
+                deadline = time.perf_counter() + 5.0
+                while time.perf_counter() < deadline:
+                    image, _ = sys2.cam.grab_frame(timeout=1.0)
+                    records = sys2.drain_records(512)
+                    if mode == "m":
+                        valid, _, _, peak, _, _ = detect_bright_target(image)
+                        if not valid:
+                            continue
+                        print(f"    Flashlight detected: peak {peak:.0f} DN")
+                    frame_tick = next((r[4] for r in reversed(records) if r[0] == 6), None)
                     break
-            sys2.motor_stop()
-            sys2.seq_stop()
+                if frame_tick is None:
+                    print("    Incomplete: no trigger frame marker. Motor stayed off.")
+                    continue
 
-            if t_frame_change is not None and t_cmd_applied is not None and t_first_motion is not None:
-                dt1 = (t_cmd_applied - t_frame_change) * 1e3
-                dt2 = (t_first_motion - t_cmd_applied) * 1e3
-                if dt1 >= 0 and dt2 >= 0:
-                    dt1_list.append(dt1)
-                    dt2_list.append(dt2)
-                    print(f"    trial {k+1:2d}: frame->cmd = {dt1:6.2f} ms, cmd->motion = {dt2:6.2f} ms, total = {dt1+dt2:6.2f} ms")
+                sys2.motor_burst(direction, duty, dur_ms, wait=False)
+                print(f"    Burst sent. Latest camera marker: {frame_tick * TS_TICK_S * 1e3:.2f} ms")
+                records = []
+                deadline = time.perf_counter() + 0.5
+                while time.perf_counter() < deadline:
+                    records.extend(sys2.drain_records(512))
+                    time.sleep(0.005)
+                status = sys2.seq_status()
+                command_tick = next((r[4] for r in records if r[0] == 7), None)
+                if command_tick is None:
+                    print("    Incomplete: FPGA drive marker missing.")
+                    continue
+                print(f"    FPGA drive marker: {command_tick * TS_TICK_S * 1e3:.2f} ms")
+                samples = []
+                for record in records:
+                    if record[0] == 5 and not record[3]:
+                        elapsed_ms = (record[4] - command_tick) * TS_TICK_S * 1e3
+                        offset = np.asarray(acceleration(record)) - center
+                        deviation = float(np.linalg.norm(offset))
+                        traces.append((trial, elapsed_ms, *offset, deviation, threshold))
+                        if elapsed_ms >= 0:
+                            samples.append((elapsed_ms, deviation))
+                peak = max((deviation for _, deviation in samples), default=0.0)
+                print(f"    Post-drive accelerometer: {len(samples)} samples, peak deviation {1000 * peak:.1f} mg")
+                motion_ms = next((prev_ms for (prev_ms, prev), (ms, value) in zip(samples, samples[1:])
+                                  if prev >= threshold and value >= threshold and ms - prev_ms <= 5.0), None)
+                if status["dropped"]:
+                    print(f"    Incomplete: telemetry FIFO dropped {status['dropped']} records.")
+                elif motion_ms is None:
+                    print("    Incomplete: no sustained accelerometer response within 500 ms.")
                 else:
-                    print(f"    trial {k+1:2d}: skipped (timestamp alignment order: dt1={dt1:.2f}, dt2={dt2:.2f})")
-            else:
-                print(f"    trial {k+1:2d}: incomplete (frame={t_frame_change}, cmd={t_cmd_applied}, motion={t_first_motion})")
+                    frame_ms = (command_tick - frame_tick) * TS_TICK_S * 1e3
+                    print(f"    Frame-marker to drive estimate: {frame_ms:.2f} ms")
+                    print(f"    Drive to first accelerometer response: {motion_ms:.2f} ms")
+                    results.append((trial, frame_ms, motion_ms))
+            finally:
+                sys2.motor_stop()
+                sys2.seq_stop()
             time.sleep(0.3)
 
-    if dt1_list:
-        out_npz = os.path.join(HERE, "part2b_latency.npz")
-        np.savez(
-            out_npz,
-            dt_frame_to_cmd_ms=np.array(dt1_list, dtype=np.float64),
-            dt_cmd_to_motion_ms=np.array(dt2_list, dtype=np.float64),
-            motion_thresh_px=thresh_px,
-            ts_resolution_ns=TS_TICK_S * 1e9,
-        )
-        print(f"Saved {out_npz}")
-        analyze_2b()
+    out_path = os.path.join(HERE, "part2b_motor_response.npz")
+    trace = np.asarray(traces, dtype=float).reshape(-1, 7)
+    np.savez(
+        out_path,
+        results=np.asarray(results, dtype=float).reshape(-1, 3),
+        trace=trace,
+        result_columns=["trial", "frame_marker_to_drive_ms", "drive_to_accel_ms"],
+        trace_columns=["trial", "relative_ms", "dx_g", "dy_g", "dz_g", "deviation_g", "threshold_g"],
+        trigger_mode=mode, duty=duty, burst_ms=dur_ms, attempted_trials=n_trials,
+    )
+    print(f"\n  Accelerometer responses: {len(results)}/{n_trials}. Saved {out_path}")
+    if len(trace):
+        fig, ax = plt.subplots(figsize=(9, 4))
+        for trial in np.unique(trace[:, 0]):
+            rows = trace[trace[:, 0] == trial]
+            ax.plot(rows[:, 1], rows[:, 5] * 1000, label=f"Trial {int(trial)}")
+        ax.axvline(0, color="black", linestyle="--", label="FPGA drive marker")
+        ax.set(xlabel="Time relative to drive (ms)", ylabel="Acceleration change (mg)")
+        ax.legend()
+        fig.tight_layout()
+        plot_path = os.path.join(HERE, "part2b_motor_response.png")
+        fig.savefig(plot_path, dpi=150)
+        plt.close(fig)
+        print(f"  Saved acceleration traces to {plot_path}")
 
 
 # ==============================================================================
@@ -780,7 +790,7 @@ def menu():
         print("  [5] Part 2b - Actuator Characterization (Both Directions + Backlash)")
         print("  [r] Part 2b - Run One Single Repeatable PWM Burst Command")
         print("  [6] Part 2b - Closed-Loop Bright-Target Tracking + Live Display")
-        print("  [7] Part 2b - Loop Latency Measurement (Common Hardware Clock)")
+        print("  [7] Part 2b - Motor Response Timing (Accelerometer)")
         print("  [8] Analyze & Plot All Saved Part 2a + 2b Datasets (Error Budget)")
         print("  [q] Quit")
         print("-" * 76)

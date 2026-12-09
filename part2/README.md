@@ -1,4 +1,4 @@
-﻿# Camera, sensor telemetry, and target tracking
+# Camera, sensor telemetry, and target tracking
 
 Part 2 combines a CMV300 camera, six I²C sensors, and a PWM-driven camera arm. The FPGA timestamps sensor readings, frame events, and motor commands on a shared clock. The host reads the telemetry, displays live video, and commands the motor from the bright target's offset from the image center.
 
@@ -19,6 +19,10 @@ python part2/part2_host.py analyze
 The live dashboard uses a USB reader thread and displays the most recent frame alongside sensor values and rates. Close the window or press Ctrl+C to stop. Optional positional arguments specify duration in seconds and exposure in milliseconds, for example `live2a 10 5`. Use a graphical Python session for the dashboard.
 
 Offline analysis works without a board or FrontPanel installation. It reads the saved NPZ files beside the scripts and regenerates the plots there. Hardware recording commands write new data to the corresponding archive filenames.
+
+## Motor response timing
+
+Menu option `[7]` records the FPGA drive marker and the response of the accelerometer mounted on the moving assembly. It prints each trial's stationary baseline, detection threshold, and peak response. The output files `part2b_motor_response.npz` and `part2b_motor_response.png` capture the response trace relative to motor drive. The accelerometer can pick up vibration as well as arm movement. The camera-marker-to-drive interval is an estimate because the latest marker is used without matching it to the trigger image. The earlier image-based latency archive is kept separately.
 
 ## Code map
 
