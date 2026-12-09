@@ -1,0 +1,216 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=0.82in]{geometry}
+\usepackage{graphicx,booktabs,amsmath}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\newcommand{\panel}[3]{\begin{center}\includegraphics[width=#1]{#2}\par\small #3\end{center}}
+\newcommand{\unit}[1]{\,\mathrm{#1}}
+\title{\vspace{-2em}Real-Time Camera Tracking\\and Instrument Characterization}
+\author{ECE 437 Final Project}
+\date{December 2026}
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+\begin{abstract}
+The CMV300 camera delivered 438.39 full-resolution frames/s over 30 seconds on the 40 MHz LVDS link. With six sensor streams enabled, the host sustained 437.83 frames/s with zero recorded ring or telemetry drops. The archived saturated exposure sweep gives 60.6 dB dynamic range. The latest sweep does not reach a confirmed saturation plateau. The tracking runs show large errors and intermittent actuator response. Together with a 14.1--15.8 Hz controller update rate, these measurements implicate the actuator and control loop. The available trials do not isolate a single dominant error term.
+\end{abstract}
+\section{Instrument and camera link}
+The Artix-7 FPGA on the Opal Kelly XEM7310-A75 aligns five LVDS lanes using the CMV300 training word and sweeps their input delays. The receiver emits the same FIFO format as the parallel reference path. The DDR3 ring buffers frames and a USB 3.0 FrontPanel block pipe delivers packed 12-bit pixels to the host. At $648\times488$, two pixels occupy three bytes. The 350 frames/s target requires 166.0 MB/s of packed payload, compared with 221.4 MB/s for 16-bit words. Both fit the measured 297 MB/s pipe at the target rate. At 480 frames/s, the packed stream requires 227.7 MB/s while 16-bit words require 303.6 MB/s, before block padding.
+
+The 40 MHz run delivered 13,152 frames in 30.0007 s. The six ring drops matched six frame-sequence gaps, and the FIFO overflow flag stayed clear. The parallel and LVDS images of one static scene had a correlation of 0.98759.
+\panel{0.64\linewidth}{part1/referee.png}{Figure 1. Static-scene comparison between the parallel and LVDS paths.}
+
+\clearpage
+\subsection{Lane calibration}
+For each lane I used the longest contiguous interval with at least 250 training matches at each tap and selected its midpoint, rounding upward. At 78.125 ps per tap, the observed width is 1.48--1.64 ns. All windows touch tap 31, so the observed widths and right margins are lower bounds on the physical eye. Temperature, a different board, or extra cable delay could shift the sampled window.
+
+\begin{center}
+\begin{tabular}{rrrrrr}
+\toprule
+Lane & Passing taps & Selected tap & Width (taps) & Width (ps) & Left/right margin (taps, ps)\\
+\midrule
+0 & 11--31 & 21 & 21 & 1641 & 10/10,\ 781/781\\
+1 & 12--31 & 22 & 20 & 1563 & 10/9,\ 781/703\\
+2 & 11--31 & 21 & 21 & 1641 & 10/10,\ 781/781\\
+3 & 12--31 & 22 & 20 & 1563 & 10/9,\ 781/703\\
+4 & 13--31 & 22 & 19 & 1484 & 9/9,\ 703/703\\
+\bottomrule
+\end{tabular}
+\end{center}
+\panel{0.70\linewidth}{part1/eye_scan.png}{Figure 2. Training-word matches across 32 delay taps.}
+\section{Sensor characterization}
+I analyzed the central $100\times100$ pixels of two frames per exposure with the scene and focus fixed. For each pair $A,B$, the mean and spatial spread come from $(A+B)/2$, and temporal noise is $\sigma_t=\operatorname{std}(A-B)/\sqrt{2}$. The difference cancels static pixel-to-pixel structure, and division by $\sqrt{2}$ converts the variance of the pair difference to per-frame variance under independent temporal noise. A capped pair at minimum exposure gives the dark offset and an independent read-noise estimate.
+
+The numerical results and Figures 3--5 use the saturated sweep recovered from repository revision \texttt{da83047}. I reproduced them with the current analysis script and the recorded 386 lx, $f/2.0$ inputs. The current checkout contains a different sweep. Its 15 exposures cover 56.9 $\mu$s to 13.04 ms and reach 3417.69 DN in the region of interest. The current analysis rejects this sweep because it does not show a confirmed plateau and variance roll-off. Its capped-pair noise is 3.592 DN RMS. That figure is directly measured in DN. Conversion to electrons requires a gain for that run.
+
+\clearpage
+\subsection{Linearity, signal-to-noise ratio, and photon transfer}
+The historical linear-region fit yielded 0.1040 DN/$\mu$s and $R^2=0.999911$. Its largest absolute deviation was $+0.14\%$ of full scale at 56.9 $\mu$s. Spatial spread grows approximately with signal as pixel response nonuniformity becomes important. Shot noise grows as the square root of the signal. Consequently SNR grows with slope $1/2$ on log axes in the shot-noise region and slope 1 where read noise is approximately constant. The crossover occurred at 30.7 dark-subtracted DN. Peak SNR was $59.7:1$ or 35.5 dB at 13.31 ms.
+
+\begin{center}
+\includegraphics[width=0.44\linewidth]{report_figures/linearity.png}\hfill
+\includegraphics[width=0.44\linewidth]{report_figures/snr.png}
+\par\small Figures 3--4. Historical linearity and SNR from the saturated sweep.
+\end{center}
+In the shot-noise region $\sigma_t^2=S/K+\sigma_r^2$, where $S$ is dark-subtracted signal in DN and $K$ is the conversion gain in electrons per DN. Four fit points gave $K=2.418\unit{e^-}/\mathrm{DN}$ with 17.4\% relative fit uncertainty. The fitted intercept was negative, so it yielded no physical read-noise estimate for comparison. The capped pair gave 3.566 DN RMS, or $8.62\unit{e^-}$ RMS. The 3811 DN plateau corresponds to $9214\unit{e^-}$, with the variance peak locating the saturation knee at 13.31 ms.
+\panel{0.49\linewidth}{report_figures/ptc.png}{Figure 5. Historical photon-transfer fit and saturation estimate.}
+Dynamic range was $9214/8.62=1069:1$, or $20\log_{10}(1069)=60.6$ dB. The sensor reference gives 60 dB, $20{,}000\unit{e^-}$ full well and $20\unit{e^-}$ analog temporal noise. Both measured terms were smaller in this run, leaving a similar ratio.
+
+\clearpage
+\subsection{Quantum efficiency estimate}
+The 386 lx measured at the white target with the LM-3000 phone meter was converted to target luminance using diffuse reflectance. Lens transmission and f-number set image-plane illuminance. Dividing by luminous efficacy gives irradiance, and dividing by photon energy and multiplying by pixel area and exposure gives incident photons per pixel:
+\[
+ L=\frac{E_{\rm target}\rho}{\pi},\qquad
+ E_{\rm image}=\frac{\pi L\tau}{4N^2},\qquad
+ n_\gamma=\frac{E_{\rm image}}{\eta}\frac{p^2t}{hc/\lambda},\qquad
+ \mathrm{QE}=\frac{K(\overline{\mathrm{DN}}-\mathrm{DN}_{\rm dark})}{n_\gamma}.
+\]
+\begin{center}
+\begin{tabular}{lrl}
+\toprule
+Input & Value & Relative uncertainty used\\
+\midrule
+Target illuminance & 386 lx & 10\%\\
+Paper reflectance $\rho$ & 0.85 & 7\%\\
+Lens f-number $N$ & 2.0 & 5\%\\
+Lens transmission $\tau$ & 0.90 & 5\%\\
+Luminous efficacy $\eta$ & 300 lm/W & 15\%\\
+Effective wavelength $\lambda$ & 550 nm & 8\%\\
+Pixel pitch $p$ & $7.4\,\mu$m & Treated as fixed\\
+Conversion gain $K$ & 2.418 electrons/DN & 17.4\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+The chain gives 104 cd/m$^2$ target luminance, 18.5 lx at the image plane, 0.0615 W/m$^2$ irradiance, and $3.61\times10^{-19}$ J per photon. At the selected linear exposure of 13.31 ms, the estimate is $1.24\times10^5$ photons per pixel and $3332$ collected electrons, giving $\mathrm{QE}=(2.7\pm0.8)\%$. The propagated relative uncertainty is 29\% and includes the squared f-number dependence. The datasheet quotes 55\% QE times fill factor at 550 nm. The measured estimate uses broadband white light and an assumed optical throughput. The propagated uncertainty alone cannot account for the discrepancy, so the estimate should be treated as an optical-system measurement with unquantified systematic error.
+\panel{0.92\linewidth}{report_figures/current_sweep.png}{Figure 6. Current sweep, shown independently of the earlier full-well and QE estimates.}
+
+\clearpage
+\section{Simultaneous camera and sensor acquisition}
+The FPGA schedules transactions across two I$^2$C buses. Frame markers and sensor records share a 6.3 MHz hardware timestamp clock (158.73 ns/tick). The 30.0022 s concurrent run delivered 13,136 frames at 437.83 frames/s with zero camera-ring drops, zero telemetry FIFO drops, and zero transaction error flags. There were 13,135 frame markers in the saved telemetry capture. Host frame and marker counts cover separately collected streams.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+Stream & Records & Configured rate (Hz) & Observed rate (Hz) & Interval SD ($\mu$s)\\
+\midrule
+ADT7420 temperature & 125 & 4.167 & 4.167 & 0.0\\
+HTS221 humidity & 375 & 12.500 & 12.500 & 258.4\\
+LPS35HW pressure & 2250 & 75.000 & 74.998 & 324.4\\
+AD7156 capacitance & 1500 & 50.000 & 50.001 & 497.9\\
+LSM303 magnetometer & 6600 & 220.000 & 219.997 & 237.9\\
+LSM303 accelerometer & 12000 & 400.000 & 399.987 & 270.9\\
+CMV300 frame marker & 13135 & --- & 437.836 & 0.8\\
+\bottomrule
+\end{tabular}
+\end{center}
+\panel{0.81\linewidth}{report_figures/part2a_timeline.png}{Figure 7. First 500 ms of the concurrent acquisition on the shared FPGA clock.}
+\begin{center}
+\includegraphics[width=0.48\linewidth]{report_figures/part2a_interval_hist.png}\hfill
+\includegraphics[width=0.48\linewidth]{report_figures/part2a_temp100hz.png}
+\par\small Figures 8--9. Accelerometer cadence and temperature polling at 100 Hz.
+\end{center}
+At 100 Hz, 481 of 499 consecutive ADT7420 pairs repeated. This agrees with a sensor conversion period near 240 ms. At the operating bus clock of 150 kHz, estimated 30--70\% rise times of 1.32--1.33 $\mu$s exceeded the 300 ns Fast-mode limit used in the project analysis. The error-free run establishes operation on this bench.
+
+\clearpage
+\section{Closed-loop tracking}
+A Pmod DHB1 drives the geared DC motor on the camera arm. The controller computes horizontal error from the bright target's centroid and the center of the image. It selects direction and duty from signed error and requests zero duty inside the deadband or on a lost detection. The FPGA drops enable before reversing direction and disables drive when commands go stale.
+\subsection{Actuator characterization}
+I applied repeated bursts in both directions at about 19.69 kHz PWM. The response is the absolute horizontal shift of a fixed reference after settling. The table compares trials at the same duty, duration, and direction.
+
+{\small
+\begin{center}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Direction & Duty/255 & Burst (ms) & $n$ & Mean (px) & SD (px) & Same (px) & Reverse (px) & $\geq1.5$ px\\
+\midrule
+CW & 70 & 15 & 6 & .020 & .021 & .023 & .015 & 0\\
+CW & 100 & 15 & 6 & .003 & .005 & .004 & .002 & 0\\
+CW & 130 & 15 & 6 & .019 & .031 & .008 & .029 & 0\\
+CW & 130 & 30 & 6 & .044 & .098 & .002 & .086 & 0\\
+CW & 180 & 25 & 6 & .001 & .001 & .002 & .001 & 0\\
+CW & 220 & 30 & 6 & .001 & .001 & .001 & .001 & 0\\
+CCW & 70 & 15 & 6 & .044 & .049 & .045 & .043 & 0\\
+CCW & 100 & 15 & 6 & .005 & .005 & .006 & .005 & 0\\
+CCW & 130 & 15 & 6 & .016 & .017 & .012 & .020 & 0\\
+CCW & 130 & 30 & 6 & .004 & .004 & .005 & .004 & 0\\
+CCW & 180 & 25 & 6 & .002 & .002 & .003 & .002 & 0\\
+CCW & 220 & 30 & 6 & 13.343 & 22.233 & 9.024 & 17.661 & 2\\
+\bottomrule
+\end{tabular}
+\end{center}
+}
+Only the 220/255, 30 ms CCW condition produced shifts above 1.5 px, and only in two of six repetitions. The largest shift was 52.98 px. No minimum reliably detectable burst was established. The same-direction and reversal responses for that condition differ by 8.64 px in their means, with high scatter and a larger reversal mean. The measurements do not isolate backlash or prove stiction.
+\panel{0.76\linewidth}{report_figures/part2b_actuator.png}{Figure 10. Settled displacement summarized by direction and PWM setting. Error bars show sample standard deviation.}
+
+\clearpage
+\subsection{Tracking accuracy and loss}
+RMS and the 95th percentile of absolute error use valid detections only. Loss is the fraction of evaluated frames without a valid detection. The two moving trial files each record a 2.00 s traversal. The labels identify separate runs, while the recorded times leave distinct target speeds unverified.
+\begin{center}
+\begin{tabular}{lrrrrrr}
+\toprule
+Trial & Duration (s) & Valid/evaluated & RMS (px) & P95 (px) & Loss & Controller (Hz)\\
+\midrule
+Stationary & 54.04 & 412/760 & 267.96 & 319.27 & 45.8\% & 14.06\\
+Moving slow & 45.00 & 432/710 & 148.42 & 246.58 & 39.2\% & 15.78\\
+Moving fast & 26.09 & 331/412 & 106.11 & 182.36 & 19.7\% & 15.79\\
+\bottomrule
+\end{tabular}
+\end{center}
+\panel{0.83\linewidth}{report_figures/part2b_tracking.png}{Figure 11. Horizontal error for valid detections. Lines can span intervals where detection was lost.}
+During tracking, the hardware camera period corresponds to 243.7 frames/s (4.10 ms/frame). The host reevaluated the target every 63--71 ms, equivalent to roughly 15--17 camera frame periods per controller update. The 437.83 frames/s delivered during the separate short-exposure concurrent streaming run does not describe the throughput of this per-frame tracking path.
+
+\clearpage
+\subsection{Latency and error budget}
+The image-based test captured one usable estimate. The camera marker preceded the applied drive by 6.36 ms. The drive preceded an image shift of at least 1.00 px by 434.32 ms, for 440.69 ms total. The host used the latest drained marker without pairing it to the exact analyzed image, so the two intervals are provisional. One trial gives no repeatability estimate.
+
+The complementary accelerometer test used three software-triggered 180/255 duty, 40 ms bursts. The accelerometer response includes possible vibration. It is an independently timestamped physical response and does not establish when the camera first rotated in the image.
+\begin{center}
+\begin{tabular}{rrrr}
+\toprule
+Trial & Camera marker to drive (ms) & Drive to acceleration (ms) & Threshold (mg)\\
+\midrule
+1 & 1.73 & 80.39 & 297.8\\
+2 & 3.64 & 4.24 & 13.3\\
+3 & 3.74 & 6.35 & 17.6\\
+\bottomrule
+\end{tabular}
+\end{center}
+\begin{center}
+\includegraphics[width=0.45\linewidth]{report_figures/part2b_latency.png}\hfill
+\includegraphics[width=0.53\linewidth]{part2/part2b_motor_response.png}
+\par\small Figures 12--13. Single image-based latency observation and three drive-aligned acceleration traces.
+\end{center}
+\begin{center}
+\small
+\begin{tabular}{p{0.27\linewidth}p{0.65\linewidth}}
+\toprule
+Contributor & Bench result and interpretation\\
+\midrule
+Centroid jitter & Fixed-camera jitter was not separately measured. The stationary closed-loop valid error had a 111.06 px standard deviation, which also includes camera motion and detection behavior.\\
+Actuator variability & The only setting with detected shifts had 22.23 px repeat SD.\\
+Reversal / low command & At the strongest CCW setting, same-direction and reversal means were 9.02 and 17.66 px. The other 11 conditions had zero of six shifts at or above 1.5 px.\\
+Lag & For fixed-camera image speed $v$ in pixels/s, the single image-based observation gives $e_{\rm lag}\approx0.44069\,v$ pixels. Neither speed was measured in pixels/s, so a numeric lag contribution is unresolved.\\
+\bottomrule
+\end{tabular}
+\end{center}
+Intermittent motion is the clearest observed problem, especially because the stationary trial had large error even with zero target speed. Slow host updates and substantial detection loss also limit tracking. A quantitative combined error budget requires independent jitter, image-aligned repeated latency, and fixed-camera target-speed measurements.
+
+\clearpage
+\section*{Data and reproduction}
+\begin{itemize}
+\item Camera link: \path{part1/acq_stats.npz}, \path{part1/acq_seq.npy}, \path{part1/eye_scan.npy}, and \path{part1/referee.npz}.
+\item Exposure characterization: \path{part1/sweep.npz} for the current sweep, \path{part1/analysis_results.txt} for the historical transcript, and Git revision \texttt{da83047} for the historical raw sweep. To recover it without modifying the current checkout, use \texttt{git archive da83047 part1/sweep.npz} and extract the archive separately. Run \path{part1/part1_analysis.py} with that sweep and the recorded 386 lx, f/2.0 and LM-3000 meter inputs.
+\item Concurrent sensing archives hold payloads or temperature readings with hardware timestamps. Files are \path{part2/part2a_run30s.npz} and \path{part2/part2a_temp100hz.npz}.
+\item Actuator bursts and settled displacements are in \path{part2/part2b_actuator.npz}. The three \path{part2/part2b_trial_*.npz} archives contain per-frame errors and validity flags.
+\item Latency: \path{part2/part2b_latency.npz} for the image-based observation and \path{part2/part2b_motor_response.npz} for drive-aligned accelerometer traces and timing results.
+\item Run \texttt{python part2/part2\_host.py analyze} to regenerate the standard Part 2 plots. Report-specific plots are kept in \path{report_figures/}. Build this report from the repository root with \texttt{pdflatex final\_report.tex}.
+\end{itemize}
+\section*{References}
+\begin{enumerate}
+\item ECE 437, \emph{Final Project: Real-Time Tracking, and the Instrument That Does It}. Local project handout.
+\item ECE 437, \emph{Final Project, Part 1: The Camera}. Local project handout.
+\item CMV300 datasheet, revision 2.11, Sec.\ 10. Reference sensor figures as recorded in the camera characterization transcript.
+\end{enumerate}
+\end{document}
+
