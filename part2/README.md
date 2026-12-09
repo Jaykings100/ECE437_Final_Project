@@ -1,48 +1,56 @@
-# Camera, sensor telemetry, and target tracking
+# Part 2 ? Sensor acquisition and closed-loop tracking
 
-Part 2 combines a CMV300 camera, six I²C sensors, and a PWM-driven camera arm. The FPGA timestamps sensor readings, frame events, and motor commands on a shared clock. The host reads the telemetry, displays live video, and commands the motor from the bright target's offset from the image center.
+The FPGA acquires six I?C streams alongside CMV300 video. The host detects a compact bright target and commands the motor to rotate the camera so the target moves toward the image center. See the [project handout](../Final%20Project.pdf) and [installation instructions](../README.md#installation-and-startup).
 
-## Run the software
+## Run Part 2
 
-Install NumPy and Matplotlib in the Python environment you use to run the project. Hardware commands also need the Opal Kelly FrontPanel SDK built for that Python version. Set `OK_API_PATH` if the SDK is outside the default locations searched by `python/fp_api.py`.
+Run `python part2/part2_host.py` from the repository root. Use `--help` to list the command-line equivalents.
 
-From the repository root:
-
-```sh
-python -m pip install numpy matplotlib
-python part2/part2_host.py --help
-python part2/part2_host.py
-python part2/part2_host.py live2a
-python part2/part2_host.py analyze
-```
-
-The live dashboard uses a USB reader thread and displays the most recent frame alongside sensor values and rates. Close the window or press Ctrl+C to stop. Optional positional arguments specify duration in seconds and exposure in milliseconds, for example `live2a 10 5`. Use a graphical Python session for the dashboard.
-
-Offline analysis works without a board or FrontPanel installation. It reads the saved NPZ files beside the scripts and regenerates the plots there. Hardware recording commands write new data to the corresponding archive filenames.
-
-## Motor response timing
-
-Menu option `[7]` records the FPGA drive marker and the response of the accelerometer mounted on the moving assembly. It prints each trial's stationary baseline, detection threshold, and peak response. The output files `part2b_motor_response.npz` and `part2b_motor_response.png` capture the response trace relative to motor drive. The accelerometer can pick up vibration as well as arm movement. The camera-marker-to-drive interval is an estimate because the latest marker is used without matching it to the trigger image. The earlier image-based latency archive is kept separately.
-
-## Code map
-
-| File | Role |
+| Menu | Operation |
 | --- | --- |
-| `part2_host.py` | Command-line entry point, live dashboard, acquisition, tracking, and bench measurements |
-| `part2_system.py` | Sensor setup, telemetry decoding, and motor commands |
-| `part2_analysis.py` | Offline statistics and plots for recorded runs |
-| `tb_part2.v` | FPGA testbench for the I²C engine, sequencer, and motor PWM |
-| `../hdl/` | FPGA sources used by the Vivado build. The matching Part 2 RTL files in this directory are reference copies. |
+| `[1]` | Record simultaneous full-resolution video and six sensor streams |
+| `[2]` | Poll the ADT7420 at 100 Hz to observe repeated values |
+| `[3]` | Open the live camera and six-sensor dashboard |
+| `[4]` | Summarize I?C bus rise-time measurements |
+| `[5]`, `[r]` | Characterize repeatable PWM bursts or issue one burst |
+| `[6]` | Track a bright target, show the live image, and save error and loss data |
+| `[7]` | Time the motor drive and accelerometer response, using a software burst or flashlight step |
+| `[8]` | Analyze saved data and regenerate plots, including the earlier image-based latency plot |
 
-## Saved measurement checklist
+`python part2/part2_host.py live2a` opens the dashboard without the menu. Optional positional arguments set duration in seconds and exposure in milliseconds, for example `live2a 10 5`. Close the window or press Ctrl+C to stop. Offline analysis uses `python part2/part2_host.py analyze` and needs no FrontPanel SDK. Recording commands write new data to their corresponding archive paths.
 
-This checklist reflects the files in this directory. The hardware demonstration has already taken place.
+## Simultaneous acquisition
 
-- [x] **Simultaneous camera and sensors.** The 30.03 s archive shows 13,264 full-resolution frames at 441.72 fps with one camera-ring drop. All six sensors reached their configured rates (4.17, 12.50, 75.00, 50.00, 220.00, and 400.00 Hz) with zero recorded sensor error flags and zero telemetry FIFO drops.
-- [x] **Shared timeline.** The archive includes hardware timestamps for all six sensor streams and 13,264 frame events. The timeline and accelerometer interval histogram are included.
-- [x] **Temperature oversampling.** The 100 Hz archive contains 500 samples. Of 499 consecutive pairs, 481 had identical values.
-- [ ] **I²C rise time.** Acquisition ran at 150 kHz with zero logged bus errors. Earlier measurements put the estimated 30–70% rise time at about 1.32–1.33 µs, above the 300 ns Fast-mode limit used in the analysis.
-- [ ] **Repeatable arm motion.** The actuator archive contains 72 bursts at six duty and duration settings in both directions. The largest settled image shift was 0.13 px, below the 1.5 px analysis threshold. A repeat run with a textured, fixed reference and measurable arm motion would establish the minimum reliable burst and quantify matched reversal effects.
-- [ ] **Physical centering and moving trials.** The saved stationary trial had 130.50 px RMS error, 271.66 px P95 absolute error, and zero losses over 173 evaluated frames. The trial did not establish centering. The slow and fast trials along the same path have no saved data here.
-- [ ] **Two-stage latency.** The timing routine needs to pair each analyzed image with its own hardware frame marker. An observed target change and motion of a fixed reference provide the endpoints for frame-to-command and command-to-motion timing. No latency archive is included.
-- [ ] **Measured error budget.** Collect fixed-camera centroid jitter, motor repeatability, reversal and low-command effects, and fixed-camera target speed for both traversals. Multiply target speed by measured loop delay to estimate lag in pixels. Compare the observed tracking error with those measurements and the camera, controller, and motor timing.
+- [x] **Full-resolution video and six sensor streams.** The [30.00 s run](part2a_run30s.npz) delivered **13,136 frames at 437.83 fps** at 648 ? 488 with zero camera-ring drops, zero telemetry FIFO drops, and zero sensor error flags.
+- [x] **Individual sensor rates.** Measured temperatures, humidity, pressure, capacitance, magnetometer, and accelerometer rates were **4.167, 12.500, 74.998, 50.001, 219.997, and 399.987 Hz**, respectively.
+- [x] **Common timestamps.** The FPGA records sensor reads and camera frame events on a **6.3 MHz** timebase. The [timeline](part2a_timeline.png) and [accelerometer interval histogram](part2a_interval_hist.png) show cadence and jitter.
+- [x] **100 Hz oversampling experiment.** The [temperature archive](part2a_temp100hz.npz) contains 500 samples, with 481 of 499 consecutive pairs repeating. See the [staircase plot](part2a_temp100hz.png).
+- [ ] **I?C rise time.** The 150 kHz run recorded zero bus errors. The estimated 30?70% rise times of **1.32?1.33 ?s** exceed the 300 ns Fast-mode limit used in the analysis.
+
+## Closed-loop tracking
+
+Use one channel of the Pmod DHB1 with direction on DIR and PWM on EN. The FPGA takes EN low before reversing direction and disables drive when the controller stops or updates go stale. The configured detector requires a compact spot with a raw peak of at least 3,000 DN and local contrast of at least 500 DN. For optional angle measurements, orient the rig so rotation changes the accelerometer's gravity components, sample after settling, and measure the near-center degrees-per-pixel scale and its uncertainty.
+
+| Saved trial | RMS error | P95 absolute error | Target loss | Controller rate |
+| --- | ---: | ---: | ---: | ---: |
+| [Stationary](part2b_trial_stationary.npz) | 267.96 px | 319.27 px | 45.8% | 14.1 Hz |
+| [Moving slow](part2b_trial_moving_slow.npz) | 148.42 px | 246.58 px | 39.2% | 15.8 Hz |
+| [Moving fast](part2b_trial_moving_fast.npz) | 106.11 px | 182.36 px | 19.7% | 15.8 Hz |
+
+Error metrics use valid detections along the controlled axis. Loss uses all evaluated frames. The archives report a camera frame cadence of **243.7 fps** from the hardware frame period. See the [tracking plot](part2b_tracking.png).
+
+- [ ] **Actuator repeatability.** Apply several duty and duration settings in both directions. Measure the settled shift of a fixed reference, report repeat spread and the smallest reliably detectable command, and compare matched same-direction and reversal trials. The [saved burst measurements](part2b_actuator.npz) show intermittent displacement, with a maximum absolute shift of **52.98 px**. A reliable minimum command is still open.
+- [ ] **Centering at two distinct speeds.** Demonstrate motor-driven camera centering with a stationary target and two different speeds over the same path. Both saved moving trials record a **2.00 s** traversal. The saved errors and losses above do not establish reliable centering.
+- [ ] **Two-stage loop latency.** Measure first target-change frame to applied motor drive, then drive to first detectable camera motion against a fixed reference. The [image-based archive](part2b_latency.npz) contains one observation of **6.36 ms** to drive and **434.32 ms** to detectable image motion. The current camera-marker selection still needs exact trigger-frame pairing.
+- [ ] **Measured error budget.** Measure fixed-camera centroid jitter, actuator variability, reversal and low-command effects, and each target's image speed with the camera held fixed. Estimate lag in pixels as image speed times measured loop latency. Compare delivered camera rate, controller update rate, and motor response time to identify the limiting stage. The saved data do not establish a dominant contributor.
+
+## Accelerometer response timing
+
+Option `[7]` monitors the accelerometer mounted on the moving assembly. It prints the baseline, threshold, drive marker, peak response, and detected onset. The [response plot](part2b_motor_response.png) aligns the acceleration traces to drive onset. The [archive](part2b_motor_response.npz) contains three software-triggered bursts at **180/255 duty for 40 ms**. Their drive-to-accelerometer delays were **80.39, 4.24, and 6.35 ms**. Acceleration can include vibration. Use the fixed-reference image measurement for the camera-motion endpoint.
+
+## Source files
+
+- [part2_host.py](part2_host.py) implements the menu, live views, and recording workflows.
+- [part2_system.py](part2_system.py) configures the devices and decodes FPGA records.
+- [part2_analysis.py](part2_analysis.py) computes statistics and generates plots.
+- [tb_part2.v](tb_part2.v) exercises the I?C engine, sequencer, and PWM controller. The Vivado build uses the RTL in [hdl/](../hdl/).
