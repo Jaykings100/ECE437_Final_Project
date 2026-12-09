@@ -1,4 +1,4 @@
-# Part 1 ? Camera link and sensor characterization
+# Part 1: Camera link and sensor characterization
 
 The 40 MHz LVDS receiver aligns against the CMV300 training pattern, scans per-lane input delay, and feeds the same downstream FIFO format as the parallel capture path. The host receives full-resolution frames and analyzes paired exposures to characterize the sensor. See the [camera handout](../Part%201%20%E2%80%93%20The%20Camera.pdf).
 
